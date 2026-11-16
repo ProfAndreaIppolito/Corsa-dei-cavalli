@@ -864,38 +864,195 @@
     };
   }
 
-  // Superficie liscia ottenuta "sfilando" sezioni ellittiche lungo +X (loft).
-  // u corre attorno alla sezione (0 = dorso), v lungo la lunghezza.
-  function loftGeometry(sections, radial = 18) {
-    const rings = sections.length;
-    const positions = new Float32Array(rings * radial * 3);
-    const uvs = new Float32Array(rings * radial * 2);
-    const indices = [];
+  const TAU = Math.PI * 2;
+  const frac = (value) => ((value % 1) + 1) % 1;
+  const wrapAngle = (a) => Math.atan2(Math.sin(a), Math.cos(a));
+  const lerpAngle = (a, b, k) => a + wrapAngle(b - a) * k;
+  const softPow = (value, exponent) => Math.max(0, value) ** exponent;
+
+  /*
+   * Anatomia di un purosangue in coordinate del tronco a riposo (metri): x in avanti, y in alto,
+   * z verso il fianco destro, origine a terra sotto il centro del corpo. Garrese 1,63 m, gomito
+   * a circa 1 m, punta della spalla–punta della natica circa 1,8 m.
+   */
+  const FRONT_JOINTS = {
+    s0: [0.55, 1.47], // perno della scapola, sotto il garrese
+    p1: [0.8, 1.2], // punta della spalla
+    elbow: [0.58, 0.98],
+    knee: [0.6, 0.53],
+    fetlock: [0.6, 0.24],
+    ground: [0.715, 0],
+  };
+  const HIND_JOINTS = {
+    hip: [-0.5, 1.32],
+    stifle: [-0.3, 1.0], // grassella
+    hock: [-0.62, 0.58], // garretto
+    fetlock: [-0.6, 0.24],
+    ground: [-0.495, 0],
+  };
+  const FRONT_Z = 0.165;
+  const HIND_Z = 0.18;
+  const NECK_BASE = [0.66, 1.33];
+  const HEAD_POLL = [0.6, 0.745]; // nuca, rispetto alla base del collo
+  const HEAD_REST = -1.01; // a riposo la testa scende di circa 58°
+  const TAIL_ROOT = [-0.93, 1.47];
+  const JOCKEY_Y = 1.66;
+  const HOOF_GROUND = 0.014; // la superficie della pista è a 1,5 cm
+
+  const angleOf = (a, b) => Math.atan2(b[1] - a[1], b[0] - a[0]);
+  const distOf = (a, b) => Math.hypot(b[0] - a[0], b[1] - a[1]);
+  const bendSide = (from, joint, to) =>
+    Math.sign((to[0] - from[0]) * (joint[1] - from[1]) - (to[1] - from[1]) * (joint[0] - from[0]));
+
+  // Angoli e lunghezze a riposo, base della cinematica inversa
+  const FRONT_REST = (() => {
+    const j = FRONT_JOINTS;
+    const r = {
+      a0: angleOf(j.s0, j.p1),
+      a1: angleOf(j.p1, j.elbow),
+      a2: angleOf(j.elbow, j.knee),
+      a3: angleOf(j.knee, j.fetlock),
+      a4: angleOf(j.fetlock, j.ground),
+      l1: distOf(j.p1, j.elbow),
+      l2: distOf(j.elbow, j.knee),
+      l3: distOf(j.knee, j.fetlock),
+      lf: distOf(j.fetlock, j.ground),
+      psi: angleOf(j.ground, j.fetlock),
+      bend: bendSide(j.p1, j.elbow, j.fetlock),
+    };
+    r.knee = r.a2 - r.a3; // il ginocchio piega lo stinco all'indietro
+    r.foot = r.a4 - r.a3;
+    return r;
+  })();
+
+  const HIND_REST = (() => {
+    const j = HIND_JOINTS;
+    const r = {
+      a1: angleOf(j.hip, j.stifle),
+      a2: angleOf(j.stifle, j.hock),
+      a3: angleOf(j.hock, j.fetlock),
+      a4: angleOf(j.fetlock, j.ground),
+      l1: distOf(j.hip, j.stifle),
+      l2: distOf(j.stifle, j.hock),
+      l3: distOf(j.hock, j.fetlock),
+      lf: distOf(j.fetlock, j.ground),
+      psi: angleOf(j.ground, j.fetlock),
+      bend: bendSide(j.hip, j.stifle, j.fetlock),
+    };
+    r.hock = r.a3 - r.a2; // il garretto piega lo stinco in avanti
+    r.foot = r.a4 - r.a3;
+    return r;
+  })();
+
+  // Profilo del tronco: dalla natica al petto (centro, semi-altezza d, semi-larghezza w)
+  const TRUNK = [
+    { x: -0.975, y: 1.36, d: 0.05, w: 0.04 },
+    { x: -0.94, y: 1.34, d: 0.15, w: 0.13, wt: 0.85, wb: 0.7 },
+    { x: -0.86, y: 1.325, d: 0.225, w: 0.205, wt: 0.92, wb: 0.72 },
+    { x: -0.72, y: 1.325, d: 0.265, w: 0.25, wt: 0.96, wb: 0.78 },
+    { x: -0.55, y: 1.33, d: 0.27, w: 0.265, wt: 0.95, wb: 0.82 },
+    { x: -0.36, y: 1.325, d: 0.26, w: 0.268, wt: 0.9, wb: 0.86 },
+    { x: -0.16, y: 1.292, d: 0.272, w: 0.275, wt: 0.86, wb: 0.9 },
+    { x: 0.06, y: 1.268, d: 0.288, w: 0.284, wt: 0.82, wb: 0.9 },
+    { x: 0.28, y: 1.268, d: 0.302, w: 0.28, wt: 0.8, wb: 0.84 },
+    { x: 0.47, y: 1.29, d: 0.315, w: 0.265, wt: 0.76, wb: 0.72 },
+    { x: 0.63, y: 1.3, d: 0.29, w: 0.245, wt: 0.74, wb: 0.62 },
+    { x: 0.76, y: 1.275, d: 0.225, w: 0.225, wt: 0.8, wb: 0.58 },
+    { x: 0.86, y: 1.24, d: 0.14, w: 0.18, wt: 0.85, wb: 0.62 },
+    { x: 0.92, y: 1.225, d: 0.075, w: 0.11 },
+    { x: 0.945, y: 1.225, d: 0.02, w: 0.03 },
+  ];
+
+  // Collo, rispetto alla sua base: profondo e largo sul garrese, sottile alla gola
+  const NECK = [
+    { x: -0.12, y: -0.08, d: 0.29, w: 0.19 },
+    { x: 0, y: 0, d: 0.33, w: 0.205 },
+    { x: 0.18, y: 0.19, d: 0.255, w: 0.165, off: 0.02 },
+    { x: 0.35, y: 0.39, d: 0.195, w: 0.13, off: 0.03 },
+    { x: 0.49, y: 0.57, d: 0.155, w: 0.11, off: 0.022 },
+    { x: 0.585, y: 0.7, d: 0.13, w: 0.1, off: 0.008 },
+    { x: 0.64, y: 0.78, d: 0.085, w: 0.075 },
+  ];
+
+  // Testa lungo il suo asse (+x) dalla nuca al muso: guance larghe, profilo dritto, muso morbido
+  const HEAD = [
+    { x: -0.06, y: -0.01, d: 0.07, w: 0.07 },
+    { x: 0.02, y: -0.045, d: 0.13, w: 0.1 },
+    { x: 0.11, y: -0.07, d: 0.175, w: 0.115 },
+    { x: 0.22, y: -0.06, d: 0.15, w: 0.104 },
+    { x: 0.33, y: -0.037, d: 0.116, w: 0.088 },
+    { x: 0.44, y: -0.03, d: 0.096, w: 0.077 },
+    { x: 0.53, y: -0.035, d: 0.09, w: 0.074 },
+    { x: 0.6, y: -0.045, d: 0.08, w: 0.07 },
+    { x: 0.645, y: -0.05, d: 0.055, w: 0.05 },
+    { x: 0.667, y: -0.05, d: 0.018, w: 0.018 },
+  ];
+
+  // Direzione della linea di sfilatura in ogni stazione e normale nel piano sagittale
+  function stationFrames(stations) {
+    return stations.map((st, s) => {
+      const prev = stations[Math.max(0, s - 1)];
+      const next = stations[Math.min(stations.length - 1, s + 1)];
+      const ang = Math.atan2(next.y - prev.y, next.x - prev.x);
+      return { ang, nx: -Math.sin(ang), ny: Math.cos(ang) };
+    });
+  }
+
+  // Punto della sezione all'angolo a (0 = lato "alto" della normale, π/2 = fianco destro)
+  function sectionPoint(st, frame, a, inflate = 0, out = [0, 0, 0]) {
+    const e = 2 / (st.n || 2.2);
+    const ca = Math.cos(a);
+    const sa = Math.sin(a);
+    const depth = (st.off || 0) + (st.d + inflate) * Math.sign(ca) * Math.abs(ca) ** e;
+    const widthFactor = ca >= 0 ? lerp(1, st.wt ?? 1, ca) : lerp(1, st.wb ?? 1, -ca);
+    out[0] = st.x + frame.nx * depth;
+    out[1] = st.y + frame.ny * depth;
+    out[2] = (st.z || 0) + (st.w + inflate) * widthFactor * Math.sign(sa) * Math.abs(sa) ** e;
+    return out;
+  }
+
+  /*
+   * Superficie organica "sfilata" lungo una linea del piano sagittale. Ogni stazione ha centro
+   * (x, y), semi-profondità d (perpendicolare alla linea) e semi-larghezza w; facoltativi off
+   * (spostamento lungo la profondità), wt/wb (larghezza relativa dei due lati, per sezioni a uovo),
+   * n (esponente della superellisse) e z. Con a0/a1 si ottiene solo una fascia (gualdrappa).
+   */
+  function organicLoft(stations, radial = 20, { a0 = 0, a1 = TAU, inflate = 0, uv = null } = {}) {
+    const closed = a1 - a0 >= TAU - 1e-6;
+    const cols = closed ? radial : radial + 1;
+    const rings = stations.length;
+    const frames = stationFrames(stations);
+    const positions = new Float32Array(rings * cols * 3);
+    const uvs = new Float32Array(rings * cols * 2);
+    const point = [0, 0, 0];
     let p = 0;
     let q = 0;
     for (let s = 0; s < rings; s += 1) {
-      const sec = sections[s];
-      const tilt = sec.tilt || 0;
-      const ct = Math.cos(tilt);
-      const st = Math.sin(tilt);
-      for (let i = 0; i < radial; i += 1) {
-        const a = (i / radial) * Math.PI * 2;
-        const ly = sec.ry * Math.cos(a);
-        const lz = sec.rx * Math.sin(a);
-        positions[p++] = sec.x - ly * st;
-        positions[p++] = sec.y + ly * ct;
-        positions[p++] = (sec.z || 0) + lz;
-        uvs[q++] = i / radial;
-        uvs[q++] = s / (rings - 1);
+      for (let i = 0; i < cols; i += 1) {
+        const k = i / radial;
+        sectionPoint(stations[s], frames[s], a0 + (a1 - a0) * k, inflate, point);
+        positions[p++] = point[0];
+        positions[p++] = point[1];
+        positions[p++] = point[2];
+        const along = s / (rings - 1);
+        if (uv) {
+          const [u, w] = uv(k, along);
+          uvs[q++] = u;
+          uvs[q++] = w;
+        } else {
+          uvs[q++] = k;
+          uvs[q++] = along;
+        }
       }
     }
+    const indices = [];
     for (let s = 0; s < rings - 1; s += 1) {
       for (let i = 0; i < radial; i += 1) {
-        const a = s * radial + i;
-        const a1 = s * radial + ((i + 1) % radial);
-        const b = a + radial;
-        const b1 = a1 + radial;
-        indices.push(a, a1, b, a1, b1, b);
+        const a = s * cols + i;
+        const a2 = s * cols + (closed ? (i + 1) % radial : i + 1);
+        const b = a + cols;
+        const b2 = a2 + cols;
+        indices.push(a, a2, b, a2, b2, b);
       }
     }
     const geo = new THREE.BufferGeometry();
@@ -906,25 +1063,183 @@
     return geo;
   }
 
-  // Segmento affusolato (arto, orecchio): costruito lungo +X e ruotato a pendere verso -Y
-  function limbSegment(length, r0, r1, material, { bulge = 0, flat = 1 } = {}) {
-    const sections = [];
-    const steps = 5;
-    for (let i = 0; i <= steps; i += 1) {
-      const u = i / steps;
-      const r = lerp(r0, r1, u) * (1 + bulge * Math.sin(Math.PI * u) * (1 - u));
-      sections.push({ x: length * u, y: 0, rx: r, ry: r * flat });
-    }
-    const m = mesh(loftGeometry(sections, 12), material);
-    m.rotation.z = -Math.PI / 2;
-    return m;
+  // Stazione del tronco interpolata a una certa x (per la gualdrappa che ne segue la forma)
+  function trunkAt(x) {
+    let k = 1;
+    while (k < TRUNK.length - 1 && TRUNK[k].x < x) k += 1;
+    const a = TRUNK[k - 1];
+    const b = TRUNK[k];
+    const u = clamp((x - a.x) / (b.x - a.x), 0, 1);
+    const mix = (key, fallback) => lerp(a[key] ?? fallback, b[key] ?? fallback, u);
+    return { x, y: mix("y", 0), d: mix("d", 0), w: mix("w", 0), wt: mix("wt", 1), wb: mix("wb", 1) };
   }
 
-  function makeJoint(parent, x, y, z) {
-    const joint = new THREE.Group();
-    joint.position.set(x, y, z);
-    parent.add(joint);
-    return joint;
+  function ellipsoidGeo(rx, ry, rz, x, y, z = 0, segments = 14) {
+    const geo = new THREE.SphereGeometry(1, segments, Math.max(6, Math.round(segments * 0.7)));
+    geo.scale(rx, ry, rz);
+    geo.translate(x, y, z);
+    return geo;
+  }
+
+  // Zoccolo: tronco di cono con la parete anteriore inclinata e la suola orizzontale
+  function hoofGeo(x) {
+    const geo = new THREE.CylinderGeometry(0.05, 0.066, 0.11, 18, 1);
+    const pos = geo.attributes.position;
+    for (let i = 0; i < pos.count; i += 1) {
+      pos.setX(i, pos.getX(i) - 0.32 * pos.getY(i));
+      pos.setZ(i, pos.getZ(i) * 0.92);
+    }
+    geo.computeVertexNormals();
+    geo.translate(x, 0.055, 0);
+    return geo;
+  }
+
+  // Ciocca di crini: tre nastri a stella lungo -y (coda), così ha volume da ogni lato
+  function hairCrossGeo(length, w0, w1) {
+    const positions = [];
+    const uvs = [];
+    const indices = [];
+    for (let k = 0; k < 3; k += 1) {
+      const a = (k * Math.PI) / 3;
+      const cx = Math.cos(a);
+      const cz = Math.sin(a);
+      const base = k * 4;
+      positions.push(
+        (-w0 / 2) * cx, 0, (-w0 / 2) * cz,
+        (w0 / 2) * cx, 0, (w0 / 2) * cz,
+        (-w1 / 2) * cx, -length, (-w1 / 2) * cz,
+        (w1 / 2) * cx, -length, (w1 / 2) * cz,
+      );
+      uvs.push(0, 1, 1, 1, 0, 0, 1, 0);
+      indices.push(base, base + 2, base + 1, base + 1, base + 2, base + 3);
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+    geo.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
+    geo.setIndex(indices);
+    geo.computeVertexNormals();
+    return geo;
+  }
+
+  // Criniera: fascia di crini adagiata sul lato destro del collo, dalla nuca al garrese
+  function maneGeo() {
+    const frames = stationFrames(NECK);
+    const cols = [];
+    for (let s = NECK.length - 1; s > 1; s -= 1) {
+      for (let k = 0; k < 2; k += 1) {
+        const u = k / 2;
+        const a = NECK[s];
+        const b = NECK[s - 1];
+        const st = {
+          x: lerp(a.x, b.x, u),
+          y: lerp(a.y, b.y, u),
+          d: lerp(a.d, b.d, u),
+          w: lerp(a.w, b.w, u),
+          off: lerp(a.off || 0, b.off || 0, u),
+        };
+        const ang = lerp(frames[s].ang, frames[s - 1].ang, u);
+        cols.push({ st, frame: { nx: -Math.sin(ang), ny: Math.cos(ang) } });
+      }
+    }
+    const rows = 3;
+    const positions = new Float32Array(cols.length * rows * 3);
+    const uvs = new Float32Array(cols.length * rows * 2);
+    const point = [0, 0, 0];
+    cols.forEach(({ st, frame }, c) => {
+      const along = c / (cols.length - 1);
+      const length = 0.08 + 0.12 * Math.sin(Math.PI * Math.min(1, along * 1.15));
+      const sweep = Math.min(1.3, length / ((st.d + st.w) / 2));
+      for (let r = 0; r < rows; r += 1) {
+        const k = r / (rows - 1);
+        sectionPoint(st, frame, sweep * k, 0.012, point);
+        const idx = c * rows + r;
+        positions[idx * 3] = point[0];
+        positions[idx * 3 + 1] = point[1];
+        positions[idx * 3 + 2] = point[2] + 0.004;
+        uvs[idx * 2] = along;
+        uvs[idx * 2 + 1] = 1 - k;
+      }
+    });
+    const indices = [];
+    for (let c = 0; c < cols.length - 1; c += 1) {
+      for (let r = 0; r < rows - 1; r += 1) {
+        const a = c * rows + r;
+        const b = a + rows;
+        indices.push(a, a + 1, b, b, a + 1, b + 1);
+      }
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute("uv", new THREE.BufferAttribute(uvs, 2));
+    geo.setIndex(indices);
+    geo.computeVertexNormals();
+    geo.userData.rows = rows;
+    return geo;
+  }
+
+  // Unisce in una sola mesh le parti statiche con lo stesso materiale (meno chiamate di disegno)
+  function mergeStatic(group) {
+    const buckets = new Map();
+    group.children.slice().forEach((child) => {
+      if (!child.isMesh || child.children.length || child.userData.keep || !child.geometry.index) return;
+      if (!buckets.has(child.material)) buckets.set(child.material, []);
+      buckets.get(child.material).push(child);
+    });
+    buckets.forEach((meshes, material) => {
+      if (meshes.length < 2) return;
+      let vertexCount = 0;
+      let indexCount = 0;
+      const prepared = meshes.map((m) => {
+        m.updateMatrix();
+        const geo = m.geometry.clone().applyMatrix4(m.matrix);
+        if (!geo.attributes.normal) geo.computeVertexNormals();
+        vertexCount += geo.attributes.position.count;
+        indexCount += geo.index.count;
+        return geo;
+      });
+      const positions = new Float32Array(vertexCount * 3);
+      const normals = new Float32Array(vertexCount * 3);
+      const uvs = new Float32Array(vertexCount * 2);
+      const indices = new Uint32Array(indexCount);
+      let vo = 0;
+      let io = 0;
+      prepared.forEach((geo) => {
+        positions.set(geo.attributes.position.array, vo * 3);
+        normals.set(geo.attributes.normal.array, vo * 3);
+        if (geo.attributes.uv) uvs.set(geo.attributes.uv.array, vo * 2);
+        const src = geo.index.array;
+        for (let k = 0; k < src.length; k += 1) indices[io + k] = src[k] + vo;
+        vo += geo.attributes.position.count;
+        io += src.length;
+        geo.dispose();
+      });
+      const merged = new THREE.BufferGeometry();
+      merged.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+      merged.setAttribute("normal", new THREE.BufferAttribute(normals, 3));
+      merged.setAttribute("uv", new THREE.BufferAttribute(uvs, 2));
+      merged.setIndex(new THREE.BufferAttribute(indices, 1));
+      meshes.forEach((m) => {
+        group.remove(m);
+        m.geometry.dispose();
+      });
+      group.add(mesh(merged, material, { shadow: meshes.some((m) => m.castShadow) }));
+    });
+  }
+
+  // Gruppo-articolazione posizionato nel punto di riposo (relativo all'articolazione madre)
+  function jointGroup(parent, at, parentAt = [0, 0]) {
+    const g = new THREE.Group();
+    g.position.set(at[0] - parentAt[0], at[1] - parentAt[1], 0);
+    parent.add(g);
+    return g;
+  }
+
+  // Parte modellata in coordinate di riposo e agganciata al gruppo che ruota nell'articolazione
+  function part(group, origin, geometry, material, z = 0) {
+    geometry.translate(-origin[0], -origin[1], z);
+    const m = mesh(geometry, material);
+    group.add(m);
+    return m;
   }
 
   const _v1 = new THREE.Vector3();
@@ -1015,19 +1330,20 @@
 
     const coatMat = new THREE.MeshPhysicalMaterial({
       map: makeCoatTexture(coat.body, coat.dapple),
-      roughness: 0.55,
+      roughness: 0.5,
       metalness: 0,
-      clearcoat: 0.25,
-      clearcoatRoughness: 0.6,
+      clearcoat: 0.3,
+      clearcoatRoughness: 0.55,
     });
-    const pointsMat = std(coat.points, { roughness: 0.7 });
-    const muzzleMat = std(coat.muzzle, { roughness: 0.85 });
-    const hairMat = new THREE.MeshStandardMaterial({ map: makeHairTexture(coat.mane), alphaTest: 0.5, side: THREE.DoubleSide, roughness: 0.95 });
-    const tailMat = std(coat.mane, { roughness: 0.95 });
+    const pointsMat = std(coat.points, { roughness: 0.62 });
+    const muzzleMat = std(coat.muzzle, { roughness: 0.8 });
+    const hairMat = new THREE.MeshStandardMaterial({ map: makeHairTexture(coat.mane), alphaTest: 0.5, side: THREE.DoubleSide, roughness: 0.9 });
+    const tailMat = std(coat.mane, { roughness: 0.9 });
     const hoofMat = std(0x2a2421, { roughness: 0.45 });
-    const whiteMat = std(0xf3efe7, { roughness: 0.8 });
-    const eyeMat = std(0x120d0b, { roughness: 0.15 });
+    const whiteMat = std(0xf3efe7, { roughness: 0.75 });
+    const eyeMat = std(0x0d0907, { roughness: 0.12 });
     const silkMat = std(laneColor.getHex(), { roughness: 0.5 });
+    const clothSilkMat = std(laneColor.getHex(), { roughness: 0.7, side: THREE.DoubleSide });
     const skinMat = std(SKINS[(rnd() * SKINS.length) | 0], { roughness: 0.8 });
     const breechesMat = std(0xf4f2ec, { roughness: 0.85 });
     const leatherMat = std(0x3d2414, { roughness: 0.6 });
@@ -1036,273 +1352,304 @@
 
     const root = new THREE.Group();
     const body = new THREE.Group();
-    body.position.y = 0.02;
     root.add(body);
 
-    // tronco: dal petto alla groppa
-    body.add(mesh(loftGeometry([
-      { x: 1.04, y: 1.22, rx: 0.06, ry: 0.1 },
-      { x: 0.96, y: 1.22, rx: 0.19, ry: 0.3 },
-      { x: 0.8, y: 1.19, rx: 0.3, ry: 0.42 },
-      { x: 0.58, y: 1.17, rx: 0.36, ry: 0.49 },
-      { x: 0.3, y: 1.13, rx: 0.38, ry: 0.5 },
-      { x: -0.05, y: 1.11, rx: 0.38, ry: 0.48 },
-      { x: -0.4, y: 1.12, rx: 0.39, ry: 0.47 },
-      { x: -0.72, y: 1.16, rx: 0.4, ry: 0.46 },
-      { x: -0.95, y: 1.2, rx: 0.32, ry: 0.38 },
-      { x: -1.1, y: 1.24, rx: 0.16, ry: 0.22 },
-      { x: -1.17, y: 1.26, rx: 0.04, ry: 0.06 },
-    ], 22), coatMat));
-    const withers = mesh(new THREE.SphereGeometry(0.2, 12, 10), coatMat);
-    withers.position.set(0.5, 1.6, 0);
-    withers.scale.set(1.5, 0.55, 0.9);
-    body.add(withers);
+    // tronco e garrese
+    body.add(mesh(organicLoft(TRUNK, 26), coatMat));
+    body.add(mesh(ellipsoidGeo(0.2, 0.075, 0.085, 0.5, 1.555), coatMat));
 
-    // collo
-    const neck = new THREE.Group();
-    neck.position.set(0.78, 1.44, 0);
-    neck.rotation.z = 0.95;
-    neck.add(mesh(loftGeometry([
-      { x: 0, y: 0, rx: 0.2, ry: 0.32 },
-      { x: 0.22, y: 0.02, rx: 0.19, ry: 0.29 },
-      { x: 0.48, y: 0.03, rx: 0.16, ry: 0.23 },
-      { x: 0.74, y: 0.03, rx: 0.13, ry: 0.17 },
-      { x: 0.95, y: 0.02, rx: 0.11, ry: 0.14 },
-    ], 18), coatMat));
-    // criniera: nastro di ciocche che ricade su un lato
-    const maneTilt = new THREE.Group();
-    maneTilt.position.set(0.5, 0.2, 0.12);
-    maneTilt.rotation.z = -0.18;
-    const maneGeo = new THREE.PlaneGeometry(0.86, 0.3, 12, 3);
-    const mane = new THREE.Mesh(maneGeo, hairMat);
+    // collo con criniera
+    const neck = jointGroup(body, NECK_BASE);
+    neck.add(mesh(organicLoft(NECK, 22), coatMat));
+    const mane = new THREE.Mesh(maneGeo(), hairMat);
     mane.castShadow = true;
-    mane.rotation.x = -1.27;
-    mane.userData.base = maneGeo.attributes.position.array.slice();
-    maneTilt.add(mane);
-    neck.add(maneTilt);
+    mane.userData.keep = true;
+    mane.userData.base = mane.geometry.attributes.position.array.slice();
+    neck.add(mane);
 
     // testa
-    const head = new THREE.Group();
-    head.position.set(0.95, 0.02, 0);
-    head.rotation.z = -1.3;
-    head.add(mesh(loftGeometry([
-      { x: -0.04, y: 0, rx: 0.1, ry: 0.12 },
-      { x: 0.08, y: 0, rx: 0.135, ry: 0.175 },
-      { x: 0.22, y: -0.01, rx: 0.125, ry: 0.165 },
-      { x: 0.36, y: -0.03, rx: 0.1, ry: 0.135 },
-      { x: 0.5, y: -0.05, rx: 0.088, ry: 0.115 },
-      { x: 0.6, y: -0.06, rx: 0.082, ry: 0.1 },
-      { x: 0.66, y: -0.07, rx: 0.045, ry: 0.06 },
-    ], 18), coatMat));
-    const jaw = mesh(new THREE.SphereGeometry(0.12, 12, 10), coatMat);
-    jaw.position.set(0.12, -0.1, 0);
-    jaw.scale.set(1.25, 0.9, 0.95);
-    head.add(jaw);
-    const muzzle = mesh(new THREE.SphereGeometry(0.09, 12, 10), muzzleMat);
-    muzzle.position.set(0.62, -0.075, 0);
-    muzzle.scale.set(1, 0.85, 0.92);
-    head.add(muzzle);
+    const head = jointGroup(neck, HEAD_POLL);
+    head.rotation.z = HEAD_REST;
+    head.add(mesh(organicLoft(HEAD, 20), coatMat));
+    head.add(mesh(ellipsoidGeo(0.05, 0.05, 0.068, 0.585, -0.08, 0, 12), muzzleMat));
     const ears = [];
     const bits = [];
     [-1, 1].forEach((side) => {
-      const nostril = mesh(new THREE.SphereGeometry(0.022, 8, 6), darkMat, { shadow: false });
-      nostril.position.set(0.665, -0.03, side * 0.05);
-      nostril.scale.set(1, 1.4, 0.8);
-      head.add(nostril);
-      const eye = mesh(new THREE.SphereGeometry(0.032, 10, 8), eyeMat, { shadow: false });
-      eye.position.set(0.17, 0.075, side * 0.128);
-      head.add(eye);
-      const ear = new THREE.Group();
-      ear.position.set(0, 0.16, side * 0.062);
-      ear.rotation.x = side * 0.22;
-      const earMesh = limbSegment(0.17, 0.045, 0.008, coatMat);
-      earMesh.rotation.z = Math.PI / 2;
-      ear.add(earMesh);
-      ear.userData.rest = 0.15;
-      ear.rotation.z = 0.15;
-      head.add(ear);
+      head.add(mesh(ellipsoidGeo(0.03, 0.027, 0.02, 0.1, 0.035, side * 0.104, 10), eyeMat));
+      head.add(mesh(ellipsoidGeo(0.028, 0.018, 0.012, 0.6, -0.028, side * 0.056, 8), darkMat));
+      const ear = jointGroup(head, [0.015, 0.085]);
+      ear.position.z = side * 0.056;
+      ear.rotation.x = side * 0.28;
+      const tip = [0.16 * Math.cos(2.45), 0.16 * Math.sin(2.45)];
+      ear.add(mesh(organicLoft([
+        { x: 0, y: 0, d: 0.03, w: 0.018 },
+        { x: tip[0] * 0.25, y: tip[1] * 0.25, d: 0.04, w: 0.016 },
+        { x: tip[0] * 0.6, y: tip[1] * 0.6, d: 0.032, w: 0.012 },
+        { x: tip[0] * 0.9, y: tip[1] * 0.9, d: 0.012, w: 0.006 },
+        { x: tip[0], y: tip[1], d: 0.003, w: 0.002 },
+      ], 10), coatMat));
       ears.push(ear);
-      // montanti della briglia e anelli del morso
-      head.add(limb(v(0.45, -0.06, side * 0.1), v(0.05, 0.06, side * 0.13), 0.008, leatherMat));
-      const ring = mesh(new THREE.TorusGeometry(0.03, 0.006, 6, 14), metalMat, { shadow: false });
-      ring.position.set(0.56, -0.1, side * 0.1);
+      // briglia: montanti e anelli del morso
+      head.add(limb(v(0.02, -0.07, side * 0.103), v(0.5, -0.1, side * 0.079), 0.008, leatherMat));
+      const ring = mesh(new THREE.TorusGeometry(0.026, 0.005, 6, 14), metalMat, { shadow: false });
+      ring.position.set(0.53, -0.1, side * 0.08);
+      ring.userData.keep = true;
       head.add(ring);
       bits.push(ring);
     });
-    if (rnd() < 0.5) {
-      const blaze = mesh(new THREE.SphereGeometry(0.06, 10, 8), whiteMat, { shadow: false });
-      blaze.position.set(0.3, 0.13, 0);
-      blaze.scale.set(rnd() < 0.5 ? 3.2 : 1.2, 0.35, 0.8);
-      head.add(blaze);
+    const noseband = new THREE.TorusGeometry(0.105, 0.011, 6, 24);
+    noseband.rotateY(Math.PI / 2);
+    noseband.scale(1, 1, 0.8);
+    noseband.translate(0.4, -0.032, 0);
+    head.add(mesh(noseband, leatherMat));
+    const browband = new THREE.TorusGeometry(0.128, 0.01, 6, 24);
+    browband.rotateY(Math.PI / 2);
+    browband.scale(1, 1, 0.82);
+    browband.translate(0.005, -0.035, 0);
+    head.add(mesh(browband, leatherMat));
+    head.add(mesh(ellipsoidGeo(0.075, 0.006, 0.066, 0.6, -0.11, 0, 10), darkMat));
+    const marking = rnd();
+    if (marking < 0.45) {
+      const blaze = new THREE.SphereGeometry(1, 14, 8);
+      blaze.scale(0.22, 0.016, marking < 0.2 ? 0.045 : 0.03);
+      blaze.rotateZ(-0.14);
+      blaze.translate(0.33, 0.075, 0);
+      head.add(mesh(blaze, whiteMat));
+    } else if (marking < 0.7) {
+      head.add(mesh(ellipsoidGeo(0.035, 0.012, 0.03, 0.14, 0.104, 0, 10), whiteMat));
     }
-    const forelock = new THREE.Mesh(new THREE.PlaneGeometry(0.16, 0.14, 2, 2), hairMat);
-    forelock.position.set(0.1, 0.165, 0);
-    forelock.rotation.x = Math.PI / 2;
-    head.add(forelock);
-    const noseband = mesh(new THREE.TorusGeometry(0.108, 0.011, 6, 20), leatherMat, { shadow: false });
-    noseband.position.set(0.48, -0.045, 0);
-    noseband.rotation.y = Math.PI / 2;
-    noseband.scale.set(0.82, 1, 1);
-    head.add(noseband);
-    const browband = mesh(new THREE.TorusGeometry(0.14, 0.009, 6, 20), leatherMat, { shadow: false });
-    browband.position.set(0.03, 0.02, 0);
-    browband.rotation.y = Math.PI / 2;
-    browband.scale.set(0.85, 1, 1);
-    head.add(browband);
-    neck.add(head);
-    body.add(neck);
+    const forelockGeo = new THREE.BufferGeometry();
+    forelockGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array([0, 0.118, -0.05, 0, 0.118, 0.05, 0.17, 0.1, -0.04, 0.17, 0.1, 0.04]), 3));
+    forelockGeo.setAttribute("uv", new THREE.BufferAttribute(new Float32Array([0, 1, 1, 1, 0, 0, 1, 0]), 2));
+    forelockGeo.setIndex([0, 2, 1, 1, 2, 3]);
+    forelockGeo.computeVertexNormals();
+    head.add(mesh(forelockGeo, hairMat, { shadow: false }));
+    mergeStatic(head);
 
-    // zampe: anteriori a 3 snodi (spalla, ginocchio, nodello), posteriori a 4 (anca, grassella, garretto, nodello)
+    // zampe anteriori: scapola, omero, avambraccio, stinco, piede (nodello, pastorale, zoccolo)
     const socks = [0, 1, 2, 3].map(() => rnd() < 0.3);
-    function buildFrontLeg(z, sock) {
-      const lowerMat = sock ? whiteMat : pointsMat;
-      const shoulder = makeJoint(body, 0.6, 1.2, z);
-      const cap = mesh(new THREE.SphereGeometry(0.16, 12, 10), coatMat);
-      cap.position.set(0, -0.02, 0);
-      cap.scale.set(1.2, 1.35, 0.85);
-      shoulder.add(cap);
-      shoulder.add(limbSegment(0.55, 0.115, 0.07, coatMat, { bulge: 0.2 }));
-      const knee = makeJoint(shoulder, 0, -0.55, 0);
-      knee.add(mesh(new THREE.SphereGeometry(0.072, 10, 8), lowerMat));
-      knee.add(limbSegment(0.42, 0.062, 0.056, lowerMat));
-      const fetlock = makeJoint(knee, 0, -0.42, 0);
-      fetlock.add(mesh(new THREE.SphereGeometry(0.06, 10, 8), lowerMat));
-      const pastern = limbSegment(0.13, 0.052, 0.05, lowerMat);
-      pastern.rotation.z = -Math.PI / 2 + 0.3;
-      fetlock.add(pastern);
-      const hoof = mesh(new THREE.CylinderGeometry(0.075, 0.095, 0.1, 12), hoofMat);
-      hoof.position.set(0.04, -0.17, 0);
-      fetlock.add(hoof);
-      return { front: true, hip: shoulder, knee, fetlock, rest: { hip: 0, knee: -0.04, fetlock: 0 } };
-    }
-    function buildHindLeg(z, sock) {
-      const lowerMat = sock ? whiteMat : pointsMat;
-      const hip = makeJoint(body, -0.7, 1.24, z);
-      hip.rotation.z = 0.5;
-      const quarter = mesh(new THREE.SphereGeometry(0.23, 12, 10), coatMat);
-      quarter.position.set(0, -0.08, 0);
-      quarter.scale.set(1.05, 1.3, 0.8);
-      hip.add(quarter);
-      hip.add(limbSegment(0.4, 0.15, 0.095, coatMat, { bulge: 0.2, flat: 1.15 }));
-      const stifle = makeJoint(hip, 0, -0.4, 0);
-      stifle.rotation.z = -1.05;
-      stifle.add(mesh(new THREE.SphereGeometry(0.095, 10, 8), coatMat));
-      stifle.add(limbSegment(0.44, 0.092, 0.058, coatMat, { bulge: 0.12 }));
-      const hock = makeJoint(stifle, 0, -0.44, 0);
-      hock.rotation.z = 0.6;
-      hock.add(mesh(new THREE.SphereGeometry(0.068, 10, 8), lowerMat));
-      hock.add(limbSegment(0.34, 0.058, 0.054, lowerMat));
-      const fetlock = makeJoint(hock, 0, -0.34, 0);
-      fetlock.add(mesh(new THREE.SphereGeometry(0.058, 10, 8), lowerMat));
-      const pastern = limbSegment(0.11, 0.05, 0.048, lowerMat);
-      pastern.rotation.z = -Math.PI / 2 + 0.3;
-      fetlock.add(pastern);
-      const hoof = mesh(new THREE.CylinderGeometry(0.072, 0.09, 0.1, 12), hoofMat);
-      hoof.position.set(0.035, -0.15, 0);
-      fetlock.add(hoof);
-      return { front: false, hip, stifle, hock, fetlock, rest: { hip: 0.5, stifle: -1.05, hock: 0.6, fetlock: 0 } };
-    }
-    const legs = [buildFrontLeg(-0.2, socks[0]), buildFrontLeg(0.2, socks[1]), buildHindLeg(-0.22, socks[2]), buildHindLeg(0.22, socks[3])];
+    const lead = rnd() < 0.5 ? -1 : 1; // galoppo a sinistra o a destra
+    const leadOffsets = (side, front) => {
+      const leading = side === lead;
+      if (front) return leading ? 0.42 : 0.31;
+      return leading ? 0.1 : 0;
+    };
 
-    // coda
-    const tail = new THREE.Group();
-    tail.position.set(-1.14, 1.28, 0);
-    const tailInner = new THREE.Group();
-    tailInner.rotation.y = Math.PI;
-    tail.add(tailInner);
-    tailInner.add(mesh(loftGeometry([
-      { x: 0, y: 0, rx: 0.05, ry: 0.05 },
-      { x: 0.16, y: -0.06, rx: 0.075, ry: 0.085 },
-      { x: 0.38, y: -0.26, rx: 0.07, ry: 0.08 },
-      { x: 0.58, y: -0.52, rx: 0.055, ry: 0.06 },
-      { x: 0.72, y: -0.8, rx: 0.035, ry: 0.04 },
-      { x: 0.8, y: -1, rx: 0.01, ry: 0.012 },
+    function buildFrontLeg(side, sock) {
+      const j = FRONT_JOINTS;
+      const lowerMat = sock ? whiteMat : pointsMat;
+      const g0 = jointGroup(body, j.s0);
+      g0.position.z = side * FRONT_Z;
+      const g1 = jointGroup(g0, j.p1, j.s0);
+      const g2 = jointGroup(g1, j.elbow, j.p1);
+      const g3 = jointGroup(g2, j.knee, j.elbow);
+      const g4 = jointGroup(g3, j.fetlock, j.knee);
+      // muscoli della spalla: affiorano appena dal torace
+      part(g0, j.s0, organicLoft([
+        { x: 0.5, y: 1.55, d: 0.04, w: 0.03 },
+        { x: 0.54, y: 1.47, d: 0.12, w: 0.06 },
+        { x: 0.62, y: 1.37, d: 0.15, w: 0.066 },
+        { x: 0.71, y: 1.27, d: 0.14, w: 0.066 },
+        { x: 0.79, y: 1.19, d: 0.085, w: 0.056 },
+        { x: 0.82, y: 1.15, d: 0.02, w: 0.02 },
+      ], 16), coatMat);
+      // braccio e tricipite
+      part(g1, j.p1, organicLoft([
+        { x: 0.84, y: 1.25, d: 0.04, w: 0.04 },
+        { x: 0.81, y: 1.2, d: 0.105, w: 0.08 },
+        { x: 0.73, y: 1.12, d: 0.145, w: 0.09, off: -0.025 },
+        { x: 0.64, y: 1.03, d: 0.12, w: 0.08, off: -0.015 },
+        { x: 0.585, y: 0.975, d: 0.075, w: 0.065 },
+        { x: 0.56, y: 0.95, d: 0.025, w: 0.025 },
+      ], 16), coatMat);
+      // avambraccio muscoloso in alto, sottile verso il ginocchio; punta del gomito
+      part(g2, j.elbow, organicLoft([
+        { x: 0.575, y: 1.05, d: 0.06, w: 0.06 },
+        { x: 0.58, y: 0.98, d: 0.085, w: 0.072, off: 0.008 },
+        { x: 0.585, y: 0.86, d: 0.08, w: 0.066, off: 0.012 },
+        { x: 0.592, y: 0.73, d: 0.063, w: 0.054, off: 0.006 },
+        { x: 0.598, y: 0.61, d: 0.05, w: 0.045 },
+        { x: 0.6, y: 0.545, d: 0.048, w: 0.044 },
+      ], 14), coatMat);
+      part(g2, j.elbow, ellipsoidGeo(0.045, 0.055, 0.045, 0.535, 0.985), coatMat);
+      // ginocchio piatto e stinco con i tendini dietro
+      part(g3, j.knee, ellipsoidGeo(0.056, 0.062, 0.05, 0.602, 0.535), pointsMat);
+      part(g3, j.knee, ellipsoidGeo(0.03, 0.035, 0.03, 0.565, 0.545, 0, 10), pointsMat);
+      part(g3, j.knee, organicLoft([
+        { x: 0.602, y: 0.52, d: 0.05, w: 0.044 },
+        { x: 0.6, y: 0.47, d: 0.043, w: 0.038, off: -0.006 },
+        { x: 0.6, y: 0.36, d: 0.04, w: 0.034, off: -0.008 },
+        { x: 0.6, y: 0.27, d: 0.046, w: 0.038, off: -0.006 },
+        { x: 0.6, y: 0.235, d: 0.04, w: 0.036 },
+      ], 12), pointsMat);
+      // nodello, pastorale e zoccolo
+      part(g4, j.fetlock, ellipsoidGeo(0.058, 0.06, 0.048, 0.597, 0.235), lowerMat);
+      part(g4, j.fetlock, ellipsoidGeo(0.028, 0.026, 0.026, 0.555, 0.205, 0, 8), lowerMat);
+      part(g4, j.fetlock, organicLoft([
+        { x: 0.6, y: 0.24, d: 0.046, w: 0.042 },
+        { x: 0.635, y: 0.17, d: 0.04, w: 0.039 },
+        { x: 0.665, y: 0.11, d: 0.045, w: 0.045 },
+        { x: 0.672, y: 0.095, d: 0.04, w: 0.04 },
+      ], 12), lowerMat);
+      part(g4, j.fetlock, hoofGeo(0.69), hoofMat);
+      [g0, g1, g2, g3, g4].forEach(mergeStatic);
+      return {
+        front: true,
+        rest: FRONT_REST,
+        g0, g1, g2, g3, g4,
+        groundX: j.ground[0],
+        bias: 0.02,
+        lift: 0.4,
+        offset: leadOffsets(side, true),
+      };
+    }
+
+    // zampe posteriori: coscia e muscoli della natica, gamba, stinco, piede
+    function buildHindLeg(side, sock) {
+      const j = HIND_JOINTS;
+      const lowerMat = sock ? whiteMat : pointsMat;
+      const g1 = jointGroup(body, j.hip);
+      g1.position.z = side * HIND_Z;
+      const g2 = jointGroup(g1, j.stifle, j.hip);
+      const g3 = jointGroup(g2, j.hock, j.stifle);
+      const g4 = jointGroup(g3, j.fetlock, j.hock);
+      part(g1, j.hip, organicLoft([
+        { x: -0.47, y: 1.56, d: 0.05, w: 0.05 },
+        { x: -0.5, y: 1.47, d: 0.19, w: 0.12 },
+        { x: -0.48, y: 1.32, d: 0.235, w: 0.15 },
+        { x: -0.42, y: 1.16, d: 0.2, w: 0.14 },
+        { x: -0.34, y: 1.04, d: 0.12, w: 0.11 },
+        { x: -0.3, y: 0.98, d: 0.045, w: 0.05 },
+      ], 18), coatMat, -side * 0.05);
+      part(g1, j.hip, organicLoft([
+        { x: -0.85, y: 1.44, d: 0.04, w: 0.05 },
+        { x: -0.86, y: 1.35, d: 0.1, w: 0.11 },
+        { x: -0.8, y: 1.2, d: 0.115, w: 0.115 },
+        { x: -0.72, y: 1.06, d: 0.1, w: 0.1 },
+        { x: -0.64, y: 0.94, d: 0.075, w: 0.08 },
+        { x: -0.6, y: 0.89, d: 0.03, w: 0.04 },
+      ], 16), coatMat, -side * 0.07);
+      // gamba con il muscolo dietro: parte da dentro la coscia, così la grassella non sporge
+      part(g2, j.stifle, organicLoft([
+        { x: -0.29, y: 1.06, d: 0.04, w: 0.045, z: -side * 0.05 },
+        { x: -0.32, y: 0.96, d: 0.105, w: 0.08, off: -0.025, z: -side * 0.022 },
+        { x: -0.41, y: 0.84, d: 0.115, w: 0.08, off: -0.045 },
+        { x: -0.51, y: 0.71, d: 0.085, w: 0.063, off: -0.028 },
+        { x: -0.59, y: 0.61, d: 0.06, w: 0.05, off: -0.008 },
+        { x: -0.625, y: 0.565, d: 0.045, w: 0.045 },
+      ], 14), coatMat);
+      // garretto, punta del garretto e stinco
+      part(g3, j.hock, ellipsoidGeo(0.062, 0.07, 0.05, -0.625, 0.585), pointsMat);
+      part(g3, j.hock, ellipsoidGeo(0.03, 0.042, 0.028, -0.68, 0.628, 0, 10), coatMat);
+      part(g3, j.hock, organicLoft([
+        { x: -0.62, y: 0.57, d: 0.052, w: 0.042 },
+        { x: -0.615, y: 0.5, d: 0.046, w: 0.037, off: -0.008 },
+        { x: -0.607, y: 0.37, d: 0.042, w: 0.034, off: -0.009 },
+        { x: -0.6, y: 0.275, d: 0.046, w: 0.037, off: -0.006 },
+        { x: -0.6, y: 0.235, d: 0.04, w: 0.035 },
+      ], 12), pointsMat);
+      part(g4, j.fetlock, ellipsoidGeo(0.056, 0.058, 0.046, -0.603, 0.235), lowerMat);
+      part(g4, j.fetlock, ellipsoidGeo(0.027, 0.025, 0.025, -0.645, 0.205, 0, 8), lowerMat);
+      part(g4, j.fetlock, organicLoft([
+        { x: -0.6, y: 0.24, d: 0.045, w: 0.041 },
+        { x: -0.567, y: 0.17, d: 0.039, w: 0.038 },
+        { x: -0.538, y: 0.11, d: 0.044, w: 0.044 },
+        { x: -0.53, y: 0.095, d: 0.039, w: 0.039 },
+      ], 12), lowerMat);
+      part(g4, j.fetlock, hoofGeo(-0.515), hoofMat);
+      [g1, g2, g3, g4].forEach(mergeStatic);
+      return {
+        front: false,
+        rest: HIND_REST,
+        g1, g2, g3, g4,
+        groundX: j.ground[0],
+        bias: 0.12,
+        lift: 0.3,
+        offset: leadOffsets(side, false),
+      };
+    }
+    // ordine: anteriore sinistra, anteriore destra, posteriore sinistra, posteriore destra
+    const legs = [buildFrontLeg(-1, socks[0]), buildFrontLeg(1, socks[1]), buildHindLeg(-1, socks[2]), buildHindLeg(1, socks[3])];
+
+    // coda: attaccatura muscolosa e tre ciocche di crini che ondeggiano
+    const tail = jointGroup(body, TAIL_ROOT);
+    tail.add(mesh(organicLoft([
+      { x: 0.04, y: 0.03, d: 0.045, w: 0.04 },
+      { x: -0.04, y: -0.01, d: 0.055, w: 0.05 },
+      { x: -0.12, y: -0.07, d: 0.05, w: 0.046 },
+      { x: -0.18, y: -0.15, d: 0.042, w: 0.04 },
+      { x: -0.21, y: -0.24, d: 0.03, w: 0.03 },
+      { x: -0.22, y: -0.28, d: 0.012, w: 0.012 },
     ], 12), tailMat));
-    [-1, 1].forEach((side) => {
-      const strand = new THREE.Mesh(new THREE.PlaneGeometry(0.16, 0.9, 1, 3), hairMat);
-      strand.position.set(0.42, -0.55, side * 0.05);
-      strand.rotation.set(0, side * 0.5, 0.45);
-      tailInner.add(strand);
+    const tailSegments = [];
+    let tailParent = tail;
+    let tailAt = [-0.1, -0.05];
+    [[0.36, 0.15, 0.22], [0.32, 0.22, 0.22], [0.3, 0.22, 0.1]].forEach(([length, w0, w1]) => {
+      const segment = new THREE.Group();
+      segment.position.set(tailAt[0], tailAt[1], 0);
+      tailParent.add(segment);
+      segment.add(mesh(hairCrossGeo(length, w0, w1), hairMat));
+      tailSegments.push(segment);
+      tailParent = segment;
+      tailAt = [0, -length * 0.9];
     });
-    body.add(tail);
 
-    // finimenti: sottosella numerato, sella, sottopancia
-    const cloth = box(0.74, 0.03, 0.9, silkMat);
-    cloth.position.set(0.1, 1.615, 0);
-    body.add(cloth);
-    const clothMat = std(0xffffff, { map: makeNumberTexture(runner.id, runner.color.base), roughness: 0.85 });
-    [1, -1].forEach((side) => {
-      const panel = new THREE.Mesh(new THREE.PlaneGeometry(0.62, 0.42), clothMat);
-      panel.position.set(0.1, 1.36, side * 0.4);
-      panel.rotation.y = side > 0 ? 0 : Math.PI;
-      panel.castShadow = true;
-      body.add(panel);
-    });
-    const saddle = mesh(new THREE.SphereGeometry(0.3, 14, 10), leatherMat);
-    saddle.position.set(0.12, 1.64, 0);
-    saddle.scale.set(1.05, 0.28, 0.85);
-    body.add(saddle);
-    const pommel = mesh(new THREE.SphereGeometry(0.09, 10, 8), leatherMat);
-    pommel.position.set(0.36, 1.7, 0);
-    pommel.scale.set(0.8, 0.7, 1);
-    body.add(pommel);
-    const cantle = mesh(new THREE.SphereGeometry(0.1, 10, 8), leatherMat);
-    cantle.position.set(-0.14, 1.7, 0);
-    cantle.scale.set(0.7, 0.7, 1.1);
-    body.add(cantle);
-    const girth = mesh(new THREE.TorusGeometry(0.5, 0.022, 6, 28), leatherMat, { shadow: false });
-    girth.position.set(0.14, 1.13, 0);
-    girth.rotation.y = Math.PI / 2;
-    girth.scale.set(0.8, 1, 1);
-    body.add(girth);
+    // gualdrappa con il numero sui fianchi, sella e sottopancia
+    const clothStations = [-0.06, 0.04, 0.16, 0.28, 0.4, 0.5].map(trunkAt);
+    const numberMat = std(0xffffff, { map: makeNumberTexture(runner.id, runner.color.base), roughness: 0.8, side: THREE.DoubleSide });
+    const square = (k) => (k - 0.5) * 1.6 + 0.5; // il numero resta quadrato sul pannello largo
+    body.add(mesh(organicLoft(clothStations, 12, { a0: -0.6, a1: 0.6, inflate: 0.012 }), clothSilkMat));
+    body.add(mesh(organicLoft(clothStations, 10, { a0: 0.6, a1: 1.78, inflate: 0.012, uv: (k, along) => [square(along), 1 - k] }), numberMat));
+    body.add(mesh(organicLoft(clothStations, 10, { a0: TAU - 1.78, a1: TAU - 0.6, inflate: 0.012, uv: (k, along) => [square(1 - along), k] }), numberMat));
+    body.add(mesh(ellipsoidGeo(0.21, 0.06, 0.175, 0.12, 1.588), leatherMat));
+    body.add(mesh(ellipsoidGeo(0.065, 0.05, 0.08, 0.31, 1.625, 0, 10), leatherMat));
+    body.add(mesh(ellipsoidGeo(0.06, 0.055, 0.1, -0.07, 1.62, 0, 10), leatherMat));
+    const girth = new THREE.TorusGeometry(0.318, 0.022, 6, 32);
+    girth.rotateY(Math.PI / 2);
+    girth.scale(1, 1, 0.88);
+    girth.translate(0.42, 1.285, 0);
+    body.add(mesh(girth, leatherMat));
+    mergeStatic(body);
 
-    // fantino in posizione da corsa: busto proteso, ginocchia alte, mani sul collo
+    // fantino accucciato da corsa: busto quasi orizzontale, ginocchia alte, mani sul collo
     const jockey = new THREE.Group();
-    jockey.position.set(0.14, 1.68, 0);
+    jockey.position.set(0.12, JOCKEY_Y, 0);
     body.add(jockey);
-    const pelvis = mesh(new THREE.SphereGeometry(0.11, 12, 10), breechesMat);
-    pelvis.scale.set(1, 0.75, 1.2);
-    jockey.add(pelvis);
+    jockey.add(mesh(ellipsoidGeo(0.11, 0.083, 0.13, 0, 0), breechesMat));
     const torso = new THREE.Group();
     jockey.add(torso);
-    torso.add(limb(v(0.02, 0.05, 0), v(0.33, 0.22, 0), 0.12, silkMat));
-    const shoulders = mesh(new THREE.SphereGeometry(0.1, 10, 8), silkMat);
-    shoulders.position.set(0.32, 0.22, 0);
-    shoulders.scale.set(0.85, 0.75, 1.55);
-    torso.add(shoulders);
+    torso.add(limb(v(0.02, 0.05, 0), v(0.33, 0.21, 0), 0.12, silkMat));
+    torso.add(mesh(ellipsoidGeo(0.085, 0.075, 0.155, 0.32, 0.21, 0, 12), silkMat));
     const sash = mesh(new THREE.TorusGeometry(0.128, 0.022, 6, 18), breechesMat, { shadow: false });
-    sash.position.set(0.19, 0.145, 0);
-    sash.quaternion.setFromUnitVectors(_zAxis, _dir.set(0.31, 0.17, 0).normalize());
+    sash.position.set(0.19, 0.14, 0);
+    sash.quaternion.setFromUnitVectors(_zAxis, _dir.set(0.31, 0.16, 0).normalize());
     torso.add(sash);
-    const headJ = mesh(new THREE.SphereGeometry(0.11, 12, 10), skinMat);
-    headJ.position.set(0.44, 0.36, 0);
-    torso.add(headJ);
+    torso.add(mesh(ellipsoidGeo(0.105, 0.11, 0.1, 0.44, 0.35, 0, 12), skinMat));
     const helmet = mesh(new THREE.SphereGeometry(0.13, 14, 12, 0, Math.PI * 2, 0, Math.PI * 0.6), silkMat);
-    helmet.position.set(0.435, 0.375, 0);
+    helmet.position.set(0.435, 0.37, 0);
     helmet.rotation.z = -0.35;
     torso.add(helmet);
     const peak = mesh(new THREE.BoxGeometry(0.11, 0.018, 0.16), silkMat, { shadow: false });
-    peak.position.set(0.55, 0.37, 0);
+    peak.position.set(0.55, 0.365, 0);
     peak.rotation.z = -0.35;
     torso.add(peak);
-    const goggles = mesh(new THREE.BoxGeometry(0.05, 0.045, 0.19), darkMat, { shadow: false });
-    goggles.position.set(0.535, 0.345, 0);
-    torso.add(goggles);
+    torso.add(mesh(new THREE.BoxGeometry(0.05, 0.045, 0.19).translate(0.535, 0.34, 0), darkMat, { shadow: false }));
     const hands = [];
     let whip = null;
     [-1, 1].forEach((side) => {
-      const sh = v(0.31, 0.19, side * 0.15);
-      const el = v(0.5, 0.02, side * 0.17);
-      const hd = v(0.68, -0.04, side * 0.11);
-      torso.add(limb(sh, el, 0.042, silkMat));
-      torso.add(limb(el, hd, 0.036, silkMat));
-      const hand = mesh(new THREE.SphereGeometry(0.045, 8, 6), skinMat, { shadow: false });
-      hand.position.copy(hd);
-      torso.add(hand);
-      hands.push(hand);
+      const shoulder = v(0.31, 0.19, side * 0.15);
+      const elbow = v(0.45, 0.03, side * 0.2);
+      const hand = v(0.62, 0.075, side * 0.085);
+      torso.add(limb(shoulder, elbow, 0.042, silkMat));
+      torso.add(limb(elbow, hand, 0.036, silkMat));
+      const handMesh = mesh(new THREE.SphereGeometry(0.045, 8, 6), skinMat, { shadow: false });
+      handMesh.position.copy(hand);
+      handMesh.userData.keep = true;
+      torso.add(handMesh);
+      hands.push(handMesh);
       if (side > 0) {
         whip = new THREE.Group();
-        whip.position.copy(hd);
+        whip.position.copy(hand);
         const whipMesh = mesh(new THREE.CylinderGeometry(0.008, 0.01, 0.55, 6), darkMat, { shadow: false });
         whipMesh.position.set(-0.12, 0.24, 0.02);
         whipMesh.rotation.z = 0.45;
@@ -1313,23 +1660,24 @@
     });
     [-1, 1].forEach((side) => {
       const hip = v(0, -0.02, side * 0.14);
-      const knee = v(0.3, 0.08, side * 0.3);
-      const ankle = v(0.14, -0.3, side * 0.43);
+      const knee = v(0.28, 0.06, side * 0.26);
+      const ankle = v(0.13, -0.3, side * 0.33);
       jockey.add(limb(hip, knee, 0.06, breechesMat));
       jockey.add(limb(knee, ankle, 0.045, darkMat));
-      const boot = mesh(new THREE.BoxGeometry(0.16, 0.05, 0.07), darkMat);
-      boot.position.set(ankle.x + 0.04, ankle.y - 0.02, ankle.z);
-      jockey.add(boot);
+      jockey.add(mesh(new THREE.BoxGeometry(0.16, 0.05, 0.07).translate(ankle.x + 0.04, ankle.y - 0.02, ankle.z), darkMat));
       const stirrup = mesh(new THREE.TorusGeometry(0.045, 0.006, 6, 12), metalMat, { shadow: false });
       stirrup.position.set(ankle.x, ankle.y - 0.03, ankle.z);
       stirrup.rotation.y = Math.PI / 2;
       jockey.add(stirrup);
-      jockey.add(limb(v(0.1, -0.06, side * 0.2), v(ankle.x, ankle.y + 0.02, ankle.z - side * 0.02), 0.01, leatherMat));
+      jockey.add(limb(v(0.08, -0.06, side * 0.22), v(ankle.x, ankle.y + 0.02, ankle.z - side * 0.02), 0.01, leatherMat));
     });
+    mergeStatic(torso);
+    mergeStatic(jockey);
 
     // redini (riposizionate ogni frame tra anelli del morso e mani)
     const reins = [0, 1].map(() => {
       const rein = mesh(new THREE.CylinderGeometry(0.009, 0.009, 1, 6), leatherMat, { shadow: false });
+      rein.userData.keep = true;
       body.add(rein);
       return rein;
     });
@@ -1345,12 +1693,12 @@
     const contact = new THREE.Mesh(new THREE.CircleGeometry(0.75, 16), new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.18, depthWrite: false }));
     contact.rotation.x = -Math.PI / 2;
     contact.position.y = 0.03;
-    contact.scale.set(1.6, 0.75, 1);
+    contact.scale.set(1.7, 0.7, 1);
     root.add(contact);
 
     return {
       runner,
-      root, body, neck, head, ears, legs, tail, mane, jockey, jockeyTorso: torso, hands, bits, reins, whip, label, contact,
+      root, body, neck, head, ears, legs, tail, tailSegments, mane, jockey, jockeyTorso: torso, hands, bits, reins, whip, label, contact,
       phase: rnd(),
       seed: rnd() * 10,
       x: START_X,
@@ -1361,21 +1709,55 @@
     };
   }
 
-  // Ciclo di un arto: appoggio (38% del ciclo, la zampa spazza indietro) e sospensione (torna avanti flettendosi)
-  function legCycle(p) {
-    const phase = ((p % 1) + 1) % 1;
-    const STANCE = 0.38;
-    if (phase < STANCE) {
-      const s = phase / STANCE;
-      return { swing: 1 - 2 * s, flex: 0.06 + 0.08 * Math.sin(Math.PI * s), load: Math.sin(Math.PI * s) };
-    }
-    const s = (phase - STANCE) / (1 - STANCE);
-    const eased = s * s * (3 - 2 * s);
-    return { swing: -1 + 2 * eased, flex: Math.sin(Math.PI * s), load: 0 };
+  // Cinematica inversa a due segmenti nel piano sagittale: angolo del primo segmento
+  function solveTwoBone(px, py, tx, ty, l1, l2, bend) {
+    const dx = tx - px;
+    const dy = ty - py;
+    const d = clamp(Math.hypot(dx, dy), Math.abs(l1 - l2) + 1e-4, l1 + l2 - 1e-4);
+    const cosA = clamp((l1 * l1 + d * d - l2 * l2) / (2 * l1 * d), -1, 1);
+    return Math.atan2(dy, dx) + bend * Math.acos(cosA);
   }
 
-  // Appoggi del galoppo trasverso (frazione di ciclo): anteriore sx, anteriore dx, posteriore sx, posteriore dx
-  const FOOTFALL = [0.45, 0.58, 0, 0.12];
+  // Zampa anteriore: la scapola ruota verso l'appoggio, poi omero e (avambraccio+stinco) raggiungono il nodello
+  function poseFrontLeg(leg, fx, fy, knee, gait) {
+    const R = FRONT_REST;
+    const j = FRONT_JOINTS;
+    const sigma = clamp(0.32 * (fx - j.fetlock[0]), -0.28, 0.28) * gait;
+    const cs = Math.cos(sigma);
+    const sn = Math.sin(sigma);
+    const ox = j.p1[0] - j.s0[0];
+    const oy = j.p1[1] - j.s0[1];
+    const px = j.s0[0] + ox * cs - oy * sn;
+    const py = j.s0[1] + ox * sn + oy * cs;
+    const lower = Math.sqrt(R.l2 * R.l2 + R.l3 * R.l3 + 2 * R.l2 * R.l3 * Math.cos(knee));
+    const a0 = R.a0 + sigma;
+    const a1 = solveTwoBone(px, py, fx, fy, R.l1, lower, R.bend);
+    const ex = px + R.l1 * Math.cos(a1);
+    const ey = py + R.l1 * Math.sin(a1);
+    const a2 = Math.atan2(fy - ey, fx - ex) + Math.atan2(R.l3 * Math.sin(knee), R.l2 + R.l3 * Math.cos(knee));
+    const a3 = a2 - knee;
+    leg.g0.rotation.z = sigma;
+    leg.g1.rotation.z = a1 - R.a1 - sigma;
+    leg.g2.rotation.z = a2 - R.a2 - (a1 - R.a1);
+    leg.g3.rotation.z = a3 - R.a3 - (a2 - R.a2);
+    return a3;
+  }
+
+  // Zampa posteriore: femore e (gamba+stinco) con il garretto che piega in avanti
+  function poseHindLeg(leg, fx, fy, hock) {
+    const R = HIND_REST;
+    const j = HIND_JOINTS;
+    const lower = Math.sqrt(R.l2 * R.l2 + R.l3 * R.l3 + 2 * R.l2 * R.l3 * Math.cos(hock));
+    const a1 = solveTwoBone(j.hip[0], j.hip[1], fx, fy, R.l1, lower, R.bend);
+    const sx = j.hip[0] + R.l1 * Math.cos(a1);
+    const sy = j.hip[1] + R.l1 * Math.sin(a1);
+    const a2 = Math.atan2(fy - sy, fx - sx) - Math.atan2(R.l3 * Math.sin(hock), R.l2 + R.l3 * Math.cos(hock));
+    const a3 = a2 + hock;
+    leg.g1.rotation.z = a1 - R.a1;
+    leg.g2.rotation.z = a2 - R.a2 - (a1 - R.a1);
+    leg.g3.rotation.z = a3 - R.a3 - (a2 - R.a2);
+    return a3;
+  }
 
   function updateReins(h) {
     for (let side = 0; side < 2; side += 1) {
@@ -1387,83 +1769,128 @@
     }
   }
 
+  /*
+   * Galoppo trasverso a quattro tempi: posteriore esterno, posteriore interno, anteriore esterno,
+   * anteriore interno, poi la sospensione con le zampe raccolte. In appoggio lo zoccolo resta
+   * fermo sul terreno (scorre all'indietro rispetto al corpo); in volo il nodello descrive un arco
+   * mentre ginocchio/garretto si flettono. La cinematica inversa ricava gli angoli delle articolazioni.
+   */
   function animateHorse(h, dt, t) {
-    const moving = h.speed > 0.35;
-    const amp = clamp(h.speed / 16, 0, 1);
+    const speed = h.speed;
+    const amp = clamp(speed / 16, 0, 1);
+    const gait = smoothstep(speed, 0.3, 3.5);
+    const idle = 1 - gait;
     const stride = h.runner.strideScale || 1;
-    const freq = moving ? clamp(h.speed / (7.2 * stride), 0.6, 2.7) : 0;
-    h.phase += dt * freq;
-    const cyc = ((h.phase % 1) + 1) % 1;
+    const freq = (1.45 + 0.06 * speed) / Math.sqrt(stride); // ~2,4 falcate al secondo a 16 m/s
+    h.phase += dt * freq * smoothstep(speed, 0.2, 1.2);
+    const cyc = frac(h.phase);
+    const duty = clamp(0.5 - 0.018 * speed, 0.2, 0.5);
+    const sweep = Math.min((speed * duty) / freq, 1.12);
     const seed = h.seed;
-    const TAU = Math.PI * 2;
 
-    h.legs.forEach((leg, i) => {
-      const c = legCycle(h.phase - FOOTFALL[i]);
-      const rest = leg.rest;
-      if (moving) {
-        if (leg.front) {
-          leg.hip.rotation.z = c.swing * (0.3 + 0.32 * amp);
-          leg.knee.rotation.z = rest.knee - c.flex * (0.3 + 1.05 * amp);
-          leg.fetlock.rotation.z = -c.load * 0.32 * amp + c.flex * 0.28 * amp;
-        } else {
-          leg.hip.rotation.z = rest.hip + c.swing * (0.26 + 0.3 * amp);
-          leg.stifle.rotation.z = rest.stifle - c.flex * (0.22 + 0.5 * amp);
-          leg.hock.rotation.z = rest.hock + c.flex * (0.28 + 0.75 * amp);
-          leg.fetlock.rotation.z = -c.load * 0.26 * amp + c.flex * 0.2 * amp;
-        }
+    // tronco: in corsa si abbassa, si solleva nella sospensione e beccheggia sugli appoggi
+    const bodyY = HOOF_GROUND - 0.07 * amp + 0.045 * amp * Math.cos(TAU * (cyc - 0.8)) + idle * 0.006 * Math.sin(t * 1.7 + seed);
+    const pitch = 0.055 * amp * Math.cos(TAU * (cyc - 0.13));
+    h.body.position.y = bodyY;
+    h.body.rotation.z = pitch;
+    const cp = Math.cos(pitch);
+    const sp = Math.sin(pitch);
+
+    for (let i = 0; i < 4; i += 1) {
+      const leg = h.legs[i];
+      const R = leg.rest;
+      const groundX = leg.groundX + leg.bias * amp;
+      const p = frac(cyc - leg.offset);
+      const psiLift = R.psi - 0.3 * amp;
+      let rx;
+      let ry;
+      let mid;
+      let footAngle;
+      let swing = -1;
+      if (p < duty) {
+        // appoggio: lo zoccolo scorre all'indietro, il nodello cede sotto il carico e poi si stacca
+        const s = p / duty;
+        const psi = R.psi + amp * (0.34 * Math.sin(Math.PI * s) - 0.3 * smoothstep(s, 0.55, 1));
+        rx = groundX + sweep * (0.5 - s) + R.lf * Math.cos(psi);
+        ry = HOOF_GROUND + R.lf * Math.sin(psi);
+        footAngle = psi + Math.PI - pitch;
+        mid = leg.front ? R.knee : R.hock + amp * (0.18 * Math.sin(Math.PI * s) - 0.24 * smoothstep(s, 0.5, 1));
       } else {
-        const shift = leg.front ? 0.04 * Math.sin(t * 0.7 + seed + i * 1.7) : 0;
-        leg.hip.rotation.z = damp(leg.hip.rotation.z, rest.hip + shift, 3, dt);
-        if (leg.front) {
-          leg.knee.rotation.z = damp(leg.knee.rotation.z, rest.knee, 3, dt);
-        } else {
-          leg.stifle.rotation.z = damp(leg.stifle.rotation.z, rest.stifle, 3, dt);
-          leg.hock.rotation.z = damp(leg.hock.rotation.z, rest.hock, 3, dt);
-        }
-        leg.fetlock.rotation.z = damp(leg.fetlock.rotation.z, 0, 3, dt);
+        // sospensione: arco del nodello dal distacco al nuovo appoggio, articolazioni raccolte
+        swing = (p - duty) / (1 - duty);
+        const s = swing;
+        const loX = groundX - sweep / 2 + R.lf * Math.cos(psiLift);
+        const loY = HOOF_GROUND + R.lf * Math.sin(psiLift);
+        const tdX = groundX + sweep / 2 + R.lf * Math.cos(R.psi);
+        const tdY = HOOF_GROUND + R.lf * Math.sin(R.psi);
+        rx = lerp(loX, tdX, s * s * (3 - 2 * s));
+        ry = lerp(loY, tdY, s) + leg.lift * amp * softPow(Math.sin(Math.PI * s), 1.2);
+        const fold = softPow(Math.sin(Math.PI * Math.min(1, s / 0.88)), 1.5);
+        mid = leg.front ? R.knee + 1.8 * amp * fold : R.hock + 0.85 * amp * fold;
       }
-    });
+      // dal riferimento del terreno a quello del tronco, che rimbalza e beccheggia
+      const by = ry - bodyY;
+      const fx = rx * cp + by * sp;
+      const fy = -rx * sp + by * cp;
+      const a3 = leg.front ? poseFrontLeg(leg, fx, fy, mid, gait) : poseHindLeg(leg, fx, fy, mid);
+      if (swing >= 0) {
+        const fold = softPow(Math.sin(Math.PI * Math.min(1, swing / 0.8)), 1.4);
+        footAngle = a3 + R.foot - (leg.front ? 1.9 : 1.2) * amp * fold;
+        if (swing < 0.15) footAngle = lerpAngle(psiLift + Math.PI - pitch, footAngle, smoothstep(swing, 0, 0.15));
+        else if (swing > 0.85) footAngle = lerpAngle(footAngle, R.psi + Math.PI - pitch, smoothstep(swing, 0.85, 1));
+      }
+      leg.g4.rotation.z = footAngle - R.a4 - (a3 - R.a3);
+    }
 
-    // tronco: fase di sospensione e beccheggio
-    h.body.position.y = 0.02 + (moving ? 0.065 * amp * Math.sin(TAU * (cyc - 0.6)) : 0.006 * Math.sin(t * 1.7 + seed));
-    h.body.rotation.z = moving ? -0.05 * amp * Math.cos(TAU * (cyc - 0.5)) : 0;
-
-    // collo e testa: si allungano con la velocità e oscillano con la falcata
-    const neckRest = lerp(0.95, 0.6, amp);
-    const headRest = lerp(-1.3, -0.8, amp);
-    h.neck.rotation.z = neckRest + (moving ? 0.07 * amp * Math.cos(TAU * (cyc - 0.5)) : 0.05 * Math.sin(t * 0.6 + seed));
-    h.neck.rotation.y = moving ? damp(h.neck.rotation.y, 0, 3, dt) : 0.15 * Math.sin(t * 0.45 + seed * 2);
-    h.head.rotation.z = headRest + (moving ? 0.05 * Math.sin(TAU * cyc) : 0.03 * Math.sin(t * 1.1 + seed));
+    // collo e testa: si distendono in avanti con la velocità e annuiscono a ogni falcata
+    // da fermo (ai cancelletti) collo alto e testa all'erta, così si vede sopra le porte
+    const nod = 0.075 * amp * Math.cos(TAU * (cyc - 0.05));
+    h.neck.rotation.z = -0.38 * amp + nod + idle * (0.14 + 0.05 * Math.sin(t * 0.6 + seed));
+    h.neck.rotation.y = idle * 0.14 * Math.sin(t * 0.45 + seed * 2);
+    const headAngle = lerp(HEAD_REST + 0.17 * idle, -0.6, amp) - 0.5 * nod + idle * 0.04 * Math.sin(t * 1.1 + seed);
+    h.head.rotation.z = headAngle - h.neck.rotation.z;
     h.ears.forEach((ear, k) => {
-      const flick = moving ? 0 : 0.35 * Math.max(0, Math.sin(t * 2.6 + seed * 3 + k * 2.1) - 0.7);
-      ear.rotation.z = ear.userData.rest - 0.55 * amp + flick;
+      const flick = idle * 0.35 * Math.max(0, Math.sin(t * 2.6 + seed * 3 + k * 2.1) - 0.7);
+      ear.rotation.z = 0.5 * amp - flick;
     });
 
-    // coda: si alza e sventola in corsa
-    h.tail.rotation.z = -0.55 * amp + 0.05 * Math.sin(TAU * cyc * 0.5 + seed);
-    h.tail.rotation.x = 0.3 * Math.sin(t * 2.3 + seed) * (moving ? 0.45 : 1);
+    // coda: si alza e si distende all'indietro, le ciocche ondeggiano nel vento
+    h.tail.rotation.z = -0.8 * amp + idle * 0.05 * Math.sin(t * 0.8 + seed);
+    h.tail.rotation.x = (0.22 - 0.14 * amp) * Math.sin(t * (1.6 + 2.2 * amp) + seed);
+    h.tailSegments.forEach((segment, k) => {
+      const wave = Math.sin(t * (2 + 8 * amp) - k * 1.25 + seed);
+      // la prima ciocca segue l'attaccatura, le altre ricadono e fluttuano
+      segment.rotation.z = (k === 0 ? -0.22 * amp : 0.16 * amp) + (0.05 + 0.12 * amp) * wave;
+      segment.rotation.x = (0.05 + 0.1 * amp) * Math.sin(t * (1.7 + 5 * amp) - k * 0.9 + seed * 2);
+    });
 
-    // criniera al vento
+    // criniera al vento: le punte si sollevano e ondeggiano
     const attr = h.mane.geometry.attributes.position;
     const base = h.mane.userData.base;
+    const rows = h.mane.geometry.userData.rows;
     for (let i = 0; i < attr.count; i += 1) {
-      const x = base[i * 3];
-      const w = (0.15 - base[i * 3 + 1]) / 0.3;
-      attr.array[i * 3 + 2] = base[i * 3 + 2] + w * (0.012 + 0.05 * amp) * Math.sin(x * 8 - t * (3 + 9 * amp) + seed);
+      const k = (i % rows) / (rows - 1);
+      const col = Math.floor(i / rows);
+      const flutter = k * (0.01 + 0.045 * amp) * Math.sin(col * 0.9 - t * (3 + 10 * amp) + seed);
+      attr.array[i * 3] = base[i * 3] - k * 0.04 * amp;
+      attr.array[i * 3 + 1] = base[i * 3 + 1] + k * 0.03 * amp;
+      attr.array[i * 3 + 2] = base[i * 3 + 2] + flutter + k * 0.03 * amp;
     }
     attr.needsUpdate = true;
 
-    // fantino: assorbe con le gambe, il busto resta quasi fermo; frustino nel finale
-    h.jockey.position.y = 1.68 + (moving ? 0.028 * amp * Math.sin(TAU * (cyc - 0.65)) : 0);
-    h.jockeyTorso.rotation.z = moving ? -0.05 * amp * Math.cos(TAU * (cyc - 0.5)) : 0.08;
+    // fantino: resta quasi orizzontale mentre il cavallo beccheggia e spinge col collo
+    h.jockey.position.y = JOCKEY_Y + 0.02 * amp * Math.cos(TAU * (cyc - 0.85));
+    h.jockey.rotation.z = -0.8 * pitch;
+    h.jockeyTorso.position.x = 0.035 * amp * Math.cos(TAU * (cyc - 0.05));
+    h.jockeyTorso.rotation.z = gait > 0.5 ? -0.04 * amp * Math.cos(TAU * (cyc - 0.5)) : 0.08;
     if (h.whip) h.whip.rotation.z = 0.6 + (amp > 0.6 ? 0.7 * Math.max(0, Math.sin(t * 3.3 + seed * 3) - 0.3) : 0);
 
     updateReins(h);
 
     // leggera deriva in corsia
-    h.lateral = moving ? 0.1 * amp * Math.sin(t * 1.1 + seed) : damp(h.lateral, 0, 2, dt);
-    h.root.rotation.y = moving ? -0.02 * amp * Math.cos(t * 1.1 + seed) : 0;
-    h.contact.material.opacity = 0.18 - 0.06 * amp * Math.max(0, Math.sin(TAU * (cyc - 0.6)));
+    h.lateral = gait > 0.5 ? 0.1 * amp * Math.sin(t * 1.1 + seed) : damp(h.lateral, 0, 2, dt);
+    h.root.rotation.y = gait > 0.5 ? -0.02 * amp * Math.cos(t * 1.1 + seed) : 0;
+    h.contact.material.opacity = 0.18 - 0.06 * amp * Math.max(0, Math.cos(TAU * (cyc - 0.8)));
   }
 
 
