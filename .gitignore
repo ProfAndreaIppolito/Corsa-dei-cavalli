@@ -1,0 +1,17 @@
+# File di sistema del Mac
+.DS_Store
+
+# Backup locali delle versioni precedenti
+.baseline*/
+
+# Screenshot e istantanee dei test
+.playwright-cli/
+
+# Configurazione locale degli strumenti di sviluppo
+.claude/
+
+# Bozza grafica e immagini della vecchia versione 2D (non usate dall'app)
+assets/reference/
+assets/horse-sprite.png
+assets/backdrop.png
+assets/start-gate-cell.svg

@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="it">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Corsa dei cavalli</title>
+    <link rel="icon" type="image/png" href="./favicon.png" />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="control-panel">
+        <div class="panel-card">
+          <header class="panel-header">
+            <h1>Corsa dei cavalli</h1>
+          </header>
+
+          <section class="panel-section runners-section">
+            <h2 id="runners-label">Cavalli in pista</h2>
+            <div class="stepper is-compact" role="group" aria-labelledby="runners-label">
+              <button class="stepper-button" id="decrease-count" type="button" aria-label="Meno cavalli in pista">
+                -
+              </button>
+              <div class="stepper-value" id="participant-count" aria-live="polite">8</div>
+              <button class="stepper-button" id="increase-count" type="button" aria-label="Più cavalli in pista">
+                +
+              </button>
+            </div>
+          </section>
+
+          <section class="panel-section roster-section" aria-labelledby="roster-title">
+            <div class="section-head">
+              <h2 id="roster-title">Classe</h2>
+              <button class="link-button" id="roster-edit" type="button">Modifica elenco</button>
+            </div>
+            <p class="roster-summary" id="roster-summary"></p>
+            <p class="roster-hint" id="roster-hint">✓ già interrogati in questo giro · «Assente» vale solo per oggi</p>
+
+            <div class="roster-editor" id="roster-editor" hidden>
+              <label class="roster-editor-label" for="roster-input">Scrivi i nomi uno per riga, oppure incolla la pagina delle presenze di ClasseViva.</label>
+              <textarea
+                class="roster-input"
+                id="roster-input"
+                rows="10"
+                spellcheck="false"
+                autocomplete="off"
+                placeholder="Rossi Anna&#10;Bianchi Luca&#10;Esposito Marco&#10;…"
+              ></textarea>
+              <div class="roster-editor-actions">
+                <button class="small-button is-primary" id="roster-save" type="button">Salva elenco</button>
+                <button class="small-button" id="roster-cancel" type="button">Annulla</button>
+              </div>
+            </div>
+
+            <ul class="roster-list" id="roster-list" aria-label="Alunni della classe"></ul>
+            <p class="roster-notice" id="roster-notice" role="status" hidden></p>
+            <button class="small-button reset-round" id="reset-round" type="button" hidden>↺ Ricomincia il giro</button>
+          </section>
+
+          <div class="panel-actions">
+            <button class="primary-button" id="start-race" type="button">
+              <span class="button-icon">▶</span>
+              <span>Avvia corsa</span>
+            </button>
+            <p class="start-hint" id="start-hint" aria-live="polite"></p>
+          </div>
+        </div>
+      </aside>
+
+      <main class="race-layout">
+        <section class="track-card">
+          <div class="track-scenery" id="race-stage">
+            <p class="sr-only" id="race-live" aria-live="polite">Griglia pronta</p>
+            <div class="finish-flash" id="finish-flash" aria-hidden="true"></div>
+            <div class="camera-switch" role="group" aria-label="Telecamera">
+              <button class="camera-button is-active" type="button" data-camera="tv" aria-pressed="true">Regia TV</button>
+              <button class="camera-button" type="button" data-camera="heli" aria-pressed="false">Elicottero</button>
+              <button class="camera-button" type="button" data-camera="chase" aria-pressed="false">Inseguimento</button>
+            </div>
+            <div class="interrogation-popover" id="interrogation-popover" role="status" aria-live="polite" hidden>
+              <button class="interrogation-close" id="close-interrogation" type="button" aria-label="Chiudi messaggio">
+                x
+              </button>
+              <div class="interrogation-message" id="interrogation-message"></div>
+            </div>
+          </div>
+        </section>
+
+        <section class="results-card">
+          <div class="results-head">
+            <h2 id="results-title">Classifica</h2>
+            <div class="results-meta" id="results-meta">Nessuna corsa avviata</div>
+          </div>
+          <div class="results-grid" id="results-grid"></div>
+        </section>
+      </main>
+    </div>
+
+    <template id="roster-row-template">
+      <li class="roster-row">
+        <label class="roster-check-wrap">
+          <input class="roster-check" type="checkbox" />
+        </label>
+        <span class="roster-name"></span>
+        <span class="roster-lane" hidden></span>
+        <button class="roster-absent" type="button" aria-pressed="false">Assente</button>
+      </li>
+    </template>
+
+    <template id="result-template">
+      <article class="result-card">
+        <span class="result-cup" aria-hidden="true">
+          <svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" fill="currentColor">
+            <path d="M19 5h-2V3H7v2H5c-1.1 0-2 .9-2 2v2c0 2.21 1.79 4 4 4h.18c.4 1.46 1.78 2.84 3.32 3.18V18H7v2h10v-2h-3.5v-1.82c1.54-.34 2.92-1.72 3.32-3.18H17c2.21 0 4-1.79 4-4V7c0-1.1-.9-2-2-2zM5 9V7h2v3.82C5.84 10.4 5 9.3 5 9zm14 0c0 .3-.84 1.4-2 1.82V7h2v2z"/>
+          </svg>
+        </span>
+        <div class="result-rank"></div>
+        <span class="result-tag" hidden>Tocca a te!</span>
+        <div class="result-runner">
+          <span class="result-badge"></span>
+          <div class="result-name"></div>
+        </div>
+      </article>
+    </template>
+
+    <script src="./assets/vendor/three.min.js"></script>
+    <script src="./race3d.js"></script>
+    <script src="./app.js"></script>
+  </body>
+</html>
