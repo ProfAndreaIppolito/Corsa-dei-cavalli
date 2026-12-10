@@ -64,6 +64,7 @@ const refs = {
   startHint: document.querySelector("#start-hint"),
   trackScenery: document.querySelector("#race-stage"),
   finishFlash: document.querySelector("#finish-flash"),
+  raceTicker: document.querySelector("#race-ticker"),
   cameraButtons: Array.from(document.querySelectorAll(".camera-button")),
   resultsTitle: document.querySelector("#results-title"),
   resultsGrid: document.querySelector("#results-grid"),
@@ -83,6 +84,28 @@ const STORAGE_KEY_ASSENTI = "corsa-cavalli:assenti";
 const STORAGE_KEY_CAVALLI = "corsa-cavalli:cavalli-in-pista";
 
 const race3d = window.Race3D || null;
+
+// Percorso: tre ostacoli da saltare (frazione di pista) e punto di atterraggio dopo ciascuno
+const COURSE = (race3d && race3d.course) || { obstacles: [0.3, 0.54, 0.78], landing: 3 / 130 };
+
+/*
+ * Imprevisti dopo un salto: il cavallo può rallentare, scivolare o cadere. A ogni ostacolo le
+ * probabilità sono identiche per tutti i cavalli, quindi l'ordine d'arrivo resta un sorteggio
+ * alla pari: ogni partente ha la stessa probabilità di arrivare ultimo.
+ */
+const INCIDENT_CHANCE = { slow: 0.05, slip: 0.03, fall: 0.015 };
+// Forma degli imprevisti leggeri: quanta velocità si perde (depth) e in quanti secondi il cavallo
+// cala, resta al minimo e recupera. I tempi sono lunghi perché un cavallo lanciato ha inerzia:
+// non frena né riparte di colpo (nel rallentamento la frenata resta intorno ai 4-5 m/s²,
+// nella scivolata, più improvvisa, intorno ai 10).
+const INCIDENT_SHAPES = {
+  slow: { depth: 0.26, attack: 1.5, hold: 0.2, release: 2.0 },
+  slip: { depth: 0.36, attack: 1.0, hold: 0.25, release: 2.2 },
+};
+const INCIDENT_VERBS = { slow: "rallenta", slip: "scivola", fall: "cade" };
+const INCIDENT_NOTES = { slow: "Rallentamento", slip: "Scivolata", fall: "Caduta" };
+const MIN_FINISH_GAP = 0.12; // secondi tra due arrivi consecutivi, perché l'ordine si legga a occhio
+const MAX_PROFILE_SAMPLES = 120 * 40;
 
 function normalizeName(name) {
   return (name ?? "").trim().toLowerCase();
@@ -314,18 +337,88 @@ function pickRaceStyle(normalizedRank) {
   return roll < 0.55 ? "front" : roll < 0.85 ? "stalker" : "closer";
 }
 
+// Inviluppo attacco–tenuta–rilascio tra 0 e 1
+function pulse(time, attack, hold, release) {
+  if (time <= 0) return 0;
+  if (time < attack) return smoothStep(0, attack, time);
+  if (time < attack + hold) return 1;
+  return 1 - smoothStep(attack + hold, attack + hold + release, time);
+}
+
+// Sorteggia gli imprevisti di un cavallo, ostacolo per ostacolo (al massimo una caduta a testa)
+function drawIncidents() {
+  const incidents = [];
+  let fallen = false;
+  COURSE.obstacles.forEach((position, obstacle) => {
+    const roll = Math.random();
+    let type = null;
+    if (roll < INCIDENT_CHANCE.fall) type = fallen ? "slip" : "fall";
+    else if (roll < INCIDENT_CHANCE.fall + INCIDENT_CHANCE.slip) type = "slip";
+    else if (roll < INCIDENT_CHANCE.fall + INCIDENT_CHANCE.slip + INCIDENT_CHANCE.slow) type = "slow";
+    if (!type) return;
+    fallen = fallen || type === "fall";
+
+    const incident = {
+      type,
+      obstacle,
+      position: position + COURSE.landing, // comincia all'atterraggio
+      landTime: Infinity, // istante dell'atterraggio, noto solo dopo aver simulato la corsa
+      side: Math.random() < 0.5 ? -1 : 1,
+      announced: false,
+    };
+    if (type === "fall") {
+      // va giù e scivola per inerzia fino a fermarsi, resta a terra, si rialza e riparte da fermo
+      Object.assign(incident, { down: 0.45, slide: 1.0, still: randomBetween(0.5, 0.8), rise: 0.8, restart: 3.2 });
+      incident.duration = incident.slide + incident.still + incident.rise * 0.6 + incident.restart;
+    } else {
+      Object.assign(incident, INCIDENT_SHAPES[type]);
+      incident.duration = incident.attack + incident.hold + incident.release;
+    }
+    incidents.push(incident);
+  });
+  return incidents;
+}
+
+// Quanto l'imprevisto si vede nella posa del cavallo: 0 = niente, 1 = al culmine
+// (time = secondi dall'atterraggio). La scivolata è improvvisa; nella caduta il cavallo
+// resta a terra per tutta la scivolata e la sosta.
+function incidentLevel(incident, time) {
+  if (incident.type === "fall") {
+    return pulse(time, incident.down, incident.slide - incident.down + incident.still, incident.rise);
+  }
+  if (incident.type === "slip") return pulse(time, 0.18, 0.5, 0.9);
+  return pulse(time, 0.6, 0.7, 1.4);
+}
+
+// Quanta andatura resta al cavallo: 1 = piena velocità, 0 = fermo
+function incidentSpeedFactor(incident, time) {
+  if (time <= 0) return 1;
+  if (incident.type === "fall") {
+    // perde velocità strisciando a terra; riparte, come dai cancelletti, quando ha quasi finito di rialzarsi
+    if (time < incident.slide) return (1 - time / incident.slide) ** 1.6;
+    const stopped = incident.slide + incident.still + incident.rise * 0.6;
+    if (time < stopped) return 0;
+    const s = (time - stopped) / incident.restart;
+    return s >= 1 ? 1 : 1 - (1 - s) ** 1.7;
+  }
+  return 1 - incident.depth * pulse(time, incident.attack, incident.hold, incident.release);
+}
+
 /*
  * Profilo di velocità realistico: reazione al cancello, accelerazione progressiva fino
  * all'andatura di crociera, variazioni di ritmo lente e continue, una mossa tattica,
- * finale in progressione o in calo. La curva viene integrata numericamente e normalizzata
- * così che il cavallo tagli il traguardo esattamente all'istante assegnato (l'ordine
- * d'arrivo resta un sorteggio; il profilo decide solo COME ci arriva).
+ * finale in progressione o in calo. La curva è normalizzata così che, senza imprevisti, il
+ * cavallo tagli il traguardo esattamente a finishTime. Poi la corsa viene simulata passo
+ * passo: quando il cavallo atterra dopo un ostacolo su cui ha un imprevisto, la sua velocità
+ * cala (o si azzera, se cade) e il tempo finale si allunga di conseguenza.
  */
-function createRaceProfile(rankIndex, totalRunners, finishTime) {
+function createRaceProfile(rankIndex, totalRunners, finishTime, incidents = []) {
   const normalizedRank = totalRunners > 1 ? rankIndex / (totalRunners - 1) : 0;
   const style = pickRaceStyle(normalizedRank);
   const launchDelay = randomBetween(0.06, 0.3) + normalizedRank * randomBetween(0, 0.1);
-  const accelTime = randomBetween(1.5, 2.2);
+  // uscita dai cancelletti: spinta forte nei primi balzi, poi sempre meno, fino all'andatura di
+  // crociera dopo circa 3,5 s (0 → 45 km/h nei primi due secondi, come un purosangue vero)
+  const accelTime = randomBetween(3.3, 3.9);
   const waves = [
     { amp: randomBetween(0.02, 0.04), period: randomBetween(2.8, 4.6), phase: Math.random() * Math.PI * 2 },
     { amp: randomBetween(0.008, 0.02), period: randomBetween(1.4, 2.2), phase: Math.random() * Math.PI * 2 },
@@ -349,15 +442,12 @@ function createRaceProfile(rankIndex, totalRunners, finishTime) {
   const midWidth = randomBetween(0.12, 0.2);
 
   const step = 1 / 120;
-  const samples = Math.ceil(finishTime / step) + 1;
-  const speeds = new Float64Array(samples);
-  for (let i = 0; i < samples; i += 1) {
-    const t = i * step;
+  const speedAt = (t) => {
     const u = t / finishTime;
     let speed = 0;
     if (t >= launchDelay) {
       const s = clamp((t - launchDelay) / accelTime, 0, 1);
-      speed = 1 - (1 - s) ** 2.4;
+      speed = 1 - (1 - s) ** 1.6;
     }
     let modifier = 1;
     modifier += early * (1 - smoothStep(0.25, 0.55, u));
@@ -366,28 +456,55 @@ function createRaceProfile(rankIndex, totalRunners, finishTime) {
     waves.forEach((wave) => {
       modifier += wave.amp * Math.sin((Math.PI * 2 * t) / wave.period + wave.phase);
     });
-    speeds[i] = speed * Math.max(0.6, modifier);
-  }
+    return speed * Math.max(0.6, modifier);
+  };
 
-  const table = new Float32Array(samples);
+  // scala: la distanza percorsa in finishTime senza imprevisti vale l'intera pista
+  const fullSteps = Math.floor(finishTime / step);
+  let cleanDistance = 0;
+  let previous = speedAt(0);
+  for (let i = 1; i <= fullSteps; i += 1) {
+    const current = speedAt(i * step);
+    cleanDistance += 0.5 * (previous + current) * step;
+    previous = current;
+  }
+  cleanDistance += 0.5 * (previous + speedAt(finishTime)) * (finishTime - fullSteps * step);
+  const scale = cleanDistance > 0 ? 1 / cleanDistance : 1;
+
+  // simulazione con gli imprevisti: tabella della distanza percorsa a ogni passo
+  const table = [0];
   let distance = 0;
-  for (let i = 1; i < samples; i += 1) {
-    distance += 0.5 * (speeds[i - 1] + speeds[i]) * step;
-    table[i] = distance;
+  let duration = MAX_PROFILE_SAMPLES * step;
+  previous = speedAt(0) * scale;
+  for (let i = 1; i < MAX_PROFILE_SAMPLES; i += 1) {
+    const t = i * step;
+    let factor = 1;
+    incidents.forEach((incident) => {
+      if (t >= incident.landTime) factor *= incidentSpeedFactor(incident, t - incident.landTime);
+    });
+    const current = speedAt(t) * scale * factor;
+    const before = distance;
+    distance += 0.5 * (previous + current) * step;
+    previous = current;
+    incidents.forEach((incident) => {
+      if (incident.landTime === Infinity && distance >= incident.position) incident.landTime = t;
+    });
+    if (distance >= 1) {
+      duration = t - step * ((distance - 1) / Math.max(distance - before, 1e-9));
+      break;
+    }
+    table.push(distance);
   }
-  const scale = distance > 0 ? 1 / distance : 1;
-  for (let i = 0; i < samples; i += 1) {
-    table[i] = Math.min(1, table[i] * scale);
-  }
-  table[samples - 1] = 1;
+  table.push(1);
 
-  return { table, step, duration: finishTime, style, launchDelay };
+  // stretch > 1 allunga l'intera corsa per distanziare due arrivi troppo vicini
+  return { table: Float32Array.from(table), step, duration, stretch: 1, style, launchDelay };
 }
 
 function getRunnerProgress(runner, elapsedMs) {
   const profile = runner.profile;
   if (!profile) return 0;
-  const t = elapsedMs / 1000;
+  const t = elapsedMs / 1000 / profile.stretch;
   if (t >= profile.duration) return 1;
   const position = Math.max(t, 0) / profile.step;
   const index = Math.min(Math.floor(position), profile.table.length - 2);
@@ -410,6 +527,8 @@ function createRunners(names) {
     wobble: Math.random() * Math.PI * 2,
     finished: false,
     finishMs: 0,
+    incidents: [], // imprevisti sorteggiati per la corsa
+    incident: null, // imprevisto in corso, letto ogni fotogramma dalla scena 3D
   }));
 }
 
@@ -430,6 +549,7 @@ function showWaiting() {
   state.view = "waiting";
   state.isRacing = false;
   state.results = [];
+  clearTicker();
   buildRaceView(DEFAULT_NAMES.slice(0, getWaitingCount()));
   if (race3d) race3d.setPhase("idle");
   refs.raceLive.textContent = "Cavalli ai cancelletti: i partenti vengono estratti all'avvio";
@@ -456,6 +576,46 @@ function getShuffledOrder(items) {
   return list;
 }
 
+/*
+ * Decide la corsa dei cavalli ai cancelletti e restituisce la durata in millisecondi.
+ * Ogni cavallo riceve un tempo di base da un sorteggio (ordine casuale uniforme) e i propri
+ * imprevisti, sorteggiati con le stesse probabilità per tutti: l'ordine d'arrivo è quello dei
+ * tempi che ne risultano. Poiché nessun cavallo è trattato diversamente dagli altri, ognuno ha
+ * la stessa probabilità di arrivare ultimo.
+ */
+function planRace() {
+  const total = state.runners.length;
+  const order = getShuffledOrder(state.runners.map((runner) => runner.id));
+  // ~9 s per il vincitore: partenza da fermo e poi circa 17-18 m/s (63 km/h) sui 130 m,
+  // la velocità reale di un purosangue; senza imprevisti il gruppo arriva entro 0.7-1.3 s
+  // a seconda del numero di partecipanti
+  const firstFinish = 8.8 + Math.random() * 0.6;
+  const rankSpacing = (0.5 + 0.1 * total) / Math.max(total - 1, 1);
+
+  state.runners.forEach((runner) => {
+    const rankIndex = order.indexOf(runner.id);
+    const baseTime = firstFinish + rankIndex * rankSpacing + Math.random() * rankSpacing * 0.35;
+    runner.incidents = drawIncidents();
+    runner.incident = null;
+    runner.profile = createRaceProfile(rankIndex, total, baseTime, runner.incidents);
+    runner.strideScale = randomBetween(0.93, 1.07);
+  });
+
+  // Due arrivi troppo vicini vengono distanziati senza cambiare l'ordine: chi segue corre
+  // l'intera gara appena più lenta (pochi centesimi), così a occhio si vede chi è davanti
+  let previous = -Infinity;
+  [...state.runners]
+    .sort((a, b) => a.profile.duration - b.profile.duration)
+    .forEach((runner) => {
+      const time = Math.max(runner.profile.duration, previous + MIN_FINISH_GAP);
+      runner.profile.stretch = time / runner.profile.duration;
+      runner.targetDuration = time * 1000;
+      previous = time;
+    });
+
+  return Math.max(...state.runners.map((runner) => runner.targetDuration));
+}
+
 function prepareRace() {
   if (state.isRacing || isEditingRoster()) return;
   const eligible = getEligibleNames();
@@ -466,6 +626,7 @@ function prepareRace() {
 
   cancelRaceFrame();
   hideInterrogationPopover();
+  clearTicker();
 
   // Estrazione dei partenti: sottoinsieme casuale uniforme degli alunni in gioco.
   // Con N in gioco e k cavalli: k/N di partire × 1/k di arrivare ultimi = 1/N per ciascuno.
@@ -474,23 +635,7 @@ function prepareRace() {
   state.results = [];
   buildRaceView(lineup);
 
-  const order = getShuffledOrder(state.runners.map((runner) => runner.id));
-  const total = state.runners.length;
-  // ~8 s per il vincitore (≈16 m/s su 130 m, velocità reale di un purosangue);
-  // il gruppo arriva entro 0.7-1.3 s a seconda del numero di partecipanti
-  const firstFinishMs = 7600 + Math.random() * 600;
-  const finishWindowMs = 500 + 100 * total;
-  const rankSpacingMs = finishWindowMs / Math.max(total - 1, 1);
-
-  state.runners.forEach((runner) => {
-    const rankIndex = order.indexOf(runner.id);
-    const rankJitter = Math.random() * rankSpacingMs * 0.35;
-    runner.targetDuration = firstFinishMs + rankIndex * rankSpacingMs + rankJitter;
-    runner.profile = createRaceProfile(rankIndex, total, runner.targetDuration / 1000);
-    runner.strideScale = randomBetween(0.93, 1.07);
-  });
-
-  state.raceDuration = Math.max(...state.runners.map((runner) => runner.targetDuration)) + 260;
+  state.raceDuration = planRace() + 260;
   state.isRacing = true;
   state.view = "racing";
   refs.trackScenery.classList.add("is-racing");
@@ -554,33 +699,93 @@ function triggerFinishFlash() {
   }, { once: true });
 }
 
-function runRaceFrame() {
-  const now = performance.now();
-  const elapsed = now - state.raceStartTime;
+// Imprevisto in corso per un cavallo all'istante dato (tempo del suo profilo, in secondi)
+function updateIncident(runner, time) {
+  runner.incident = null;
+  for (let i = runner.incidents.length - 1; i >= 0; i -= 1) {
+    const incident = runner.incidents[i];
+    const since = time - incident.landTime;
+    if (since < 0) continue;
+    if (!incident.announced) {
+      incident.announced = true;
+      announceIncident(runner, incident);
+    }
+    if (!runner.incident && since < incident.duration) {
+      runner.incident = {
+        type: incident.type,
+        level: incidentLevel(incident, since),
+        time: since,
+        side: incident.side,
+        rising: incident.type === "fall" && since > incident.slide + incident.still,
+      };
+    }
+  }
+}
+
+// Porta tutti i cavalli all'istante dato dal via (in millisecondi) e conta quelli arrivati
+function advanceRunners(elapsed) {
   let finishedCount = 0;
 
   state.runners.forEach((runner) => {
-    const normalized = clamp(elapsed / runner.targetDuration, 0, 1);
-    runner.progress = Math.max(runner.progress, getRunnerProgress(runner, elapsed));
-
-    if (!runner.finished && normalized >= 1) {
+    if (!runner.finished && elapsed >= runner.targetDuration) {
       runner.finished = true;
-      runner.finishMs = elapsed;
+      // il tempo ufficiale è quello previsto: due arrivi nello stesso fotogramma non si confondono
+      runner.finishMs = runner.targetDuration;
       runner.progress = 1;
+      runner.incident = null;
       triggerFinishFlash();
     }
 
     if (runner.finished) {
       finishedCount += 1;
+      return;
     }
+
+    runner.progress = Math.max(runner.progress, getRunnerProgress(runner, elapsed));
+    updateIncident(runner, elapsed / 1000 / runner.profile.stretch);
   });
 
-  if (finishedCount === state.runners.length) {
+  return finishedCount;
+}
+
+function runRaceFrame() {
+  const elapsed = performance.now() - state.raceStartTime;
+
+  if (advanceRunners(elapsed) === state.runners.length) {
     completeRace();
     return;
   }
 
   state.raceFrame = requestAnimationFrame(runRaceFrame);
+}
+
+function announceIncident(runner, incident) {
+  const text = `${runner.name} ${INCIDENT_VERBS[incident.type]} dopo il ${incident.obstacle + 1}° ostacolo`;
+  refs.raceLive.textContent = text;
+  showTicker(runner, incident.type === "slow" ? text : `${text}!`, incident.type);
+}
+
+// Avvisi in sovrimpressione sulla pista: al massimo tre, spariscono da soli
+function showTicker(runner, text, type) {
+  if (!refs.raceTicker) return;
+  const item = document.createElement("div");
+  item.className = `ticker-item is-${type}`;
+  const badge = document.createElement("span");
+  badge.className = "ticker-badge";
+  badge.textContent = String(runner.id);
+  badge.style.background = runner.color.base;
+  const label = document.createElement("span");
+  label.textContent = text;
+  item.append(badge, label);
+  refs.raceTicker.append(item);
+  while (refs.raceTicker.children.length > 3) {
+    refs.raceTicker.firstElementChild.remove();
+  }
+  window.setTimeout(() => item.remove(), 3400);
+}
+
+function clearTicker() {
+  if (refs.raceTicker) refs.raceTicker.innerHTML = "";
 }
 
 function completeRace() {
@@ -616,6 +821,7 @@ function finishRaceFromTimeout() {
       runner.finished = true;
       runner.finishMs = runner.targetDuration;
       runner.progress = 1;
+      runner.incident = null;
     }
   });
 
@@ -630,6 +836,13 @@ function describeLineup(count, pool) {
 
 function describeFinish(count) {
   return count === 1 ? "Ultimo alunno in gioco" : `Ordine d'arrivo casuale su ${count} partenti`;
+}
+
+// Imprevisti capitati a un cavallo durante la corsa, per la classifica
+function describeIncidents(runner) {
+  return runner.incidents
+    .filter((incident) => Number.isFinite(incident.landTime))
+    .map((incident) => `${INCIDENT_NOTES[incident.type]} al ${incident.obstacle + 1}° ostacolo`);
 }
 
 function renderResults() {
@@ -684,6 +897,13 @@ function renderResults() {
     badge.textContent = String(runner.id);
     badge.style.background = runner.color.base;
     name.textContent = runner.name;
+
+    const notes = finished ? describeIncidents(runner) : [];
+    if (notes.length) {
+      const note = fragment.querySelector(".result-note");
+      note.textContent = notes.join(" · ");
+      note.hidden = false;
+    }
 
     refs.resultsGrid.append(card);
   });

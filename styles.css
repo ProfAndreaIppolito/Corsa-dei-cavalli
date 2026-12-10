@@ -594,6 +594,78 @@ button {
   }
 }
 
+/* ─── Avvisi sugli imprevisti ──────────────────────────────────────────────── */
+
+.race-ticker {
+  position: absolute;
+  top: 14px;
+  left: 14px;
+  z-index: 5;
+  display: grid;
+  justify-items: start;
+  gap: 6px;
+  max-width: calc(100% - 28px);
+  pointer-events: none;
+}
+
+.ticker-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 14px 5px 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.95);
+  color: var(--text);
+  font-size: 0.92rem;
+  font-weight: 700;
+  box-shadow: 0 8px 22px rgba(21, 39, 83, 0.22);
+  animation:
+    ticker-in 220ms ease-out,
+    ticker-out 320ms ease-in 3s forwards;
+}
+
+.ticker-item.is-slip {
+  background: #fff4d6;
+  color: #7a4f00;
+}
+
+.ticker-item.is-fall {
+  background: var(--accent);
+  color: #fff;
+}
+
+.ticker-badge {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  color: #fff;
+  font-size: 0.86rem;
+  font-weight: 800;
+  box-shadow: inset 0 -2px 0 rgba(0, 0, 0, 0.14), 0 0 0 2px rgba(255, 255, 255, 0.9);
+}
+
+@keyframes ticker-in {
+  from {
+    opacity: 0;
+    transform: translateX(-14px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes ticker-out {
+  to {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+}
+
 /* ─── Countdown ────────────────────────────────────────────────────────────── */
 
 .countdown-overlay {
@@ -761,7 +833,8 @@ button {
   grid-template-columns: 1fr auto;
   grid-template-areas:
     "rank cup"
-    "runner runner";
+    "runner runner"
+    "note note";
   align-items: center;
   column-gap: 8px;
 }
@@ -817,6 +890,16 @@ button {
   font-size: 0.96rem;
   font-weight: 600;
   word-break: break-word;
+}
+
+/* imprevisti capitati durante la corsa */
+.result-note {
+  grid-area: note;
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 0.76rem;
+  font-weight: 700;
+  line-height: 1.3;
 }
 
 .result-card.is-podium[data-rank="1"] {
@@ -973,6 +1056,17 @@ button {
   .camera-button {
     padding: 7px 10px;
     font-size: 0.74rem;
+  }
+
+  /* sotto il selettore delle telecamere, che su schermi stretti occupa tutta la larghezza */
+  .race-ticker {
+    top: 56px;
+    left: 10px;
+    max-width: calc(100% - 20px);
+  }
+
+  .ticker-item {
+    font-size: 0.82rem;
   }
 
   .results-grid {

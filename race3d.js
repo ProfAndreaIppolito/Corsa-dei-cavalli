@@ -9,6 +9,10 @@
  *   openGates() / resetGates()      apertura/chiusura dei cancelletti
  *   flashFinish()                   lampo al traguardo
  *   setCameraMode(mode)             "tv" | "heli" | "chase"
+ *   course                          lunghezza della pista, posizione dei tre ostacoli e punto di atterraggio
+ *
+ * Il salto degli ostacoli dipende solo dalla posizione del cavallo. Gli imprevisti dopo un salto
+ * arrivano da app.js in runner.incident = { type: "slow" | "slip" | "fall", level, time, side, rising }.
  */
 (function (global) {
   "use strict";
@@ -38,6 +42,14 @@
   const STAND_X1 = FINISH_X + 24;
   const STAND_TIERS = 6;
   const SUN_DIR = new THREE.Vector3(0.42, 0.78, -0.46).normalize();
+
+  // Ostacoli: posizione lungo il percorso (frazione della pista) e zona di salto in metri
+  const OBSTACLE_PROGRESS = [0.3, 0.54, 0.78];
+  const OBSTACLE_X = OBSTACLE_PROGRESS.map((p) => START_X + p * TRACK_LENGTH);
+  const JUMP_TAKEOFF = 2.6; // stacco prima dell'ostacolo
+  const JUMP_LANDING = 3.0; // atterraggio dopo l'ostacolo
+  const JUMP_LENGTH = JUMP_TAKEOFF + JUMP_LANDING;
+  const JUMP_HEIGHT = 0.72; // quanto si solleva il tronco al culmine
 
   // Mantelli: corpo, "punti" (arti inferiori), criniera/coda, muso, pomellatura
   const COATS = [
@@ -89,6 +101,8 @@
     camPos: new THREE.Vector3(),
     camLook: new THREE.Vector3(),
     trackX: START_X,
+    wide: 0,
+    chaseZ: null,
     gatesOpen: false,
     gateAnim: 0,
     leaderName: "",
@@ -602,6 +616,99 @@
     S.scene.add(S.finishLight);
   }
 
+  // ─── Ostacoli ──────────────────────────────────────────────────────────────
+  function makeStripeTexture() {
+    const c = makeCanvas(256, 64);
+    const ctx = c.getContext("2d");
+    ctx.fillStyle = "#f7f5ee";
+    ctx.fillRect(0, 0, c.width, c.height);
+    ctx.fillStyle = "#d62828";
+    for (let x = -64; x < c.width; x += 64) {
+      ctx.beginPath();
+      ctx.moveTo(x, 64);
+      ctx.lineTo(x + 32, 64);
+      ctx.lineTo(x + 96, 0);
+      ctx.lineTo(x + 64, 0);
+      ctx.closePath();
+      ctx.fill();
+    }
+    return finishTexture(new THREE.CanvasTexture(c), true);
+  }
+
+  function makeBrickTexture() {
+    const c = makeCanvas(256, 128);
+    const ctx = c.getContext("2d");
+    ctx.fillStyle = "#d9cfc0";
+    ctx.fillRect(0, 0, c.width, c.height);
+    const bw = 64;
+    const bh = 32;
+    for (let row = 0; row < 4; row += 1) {
+      for (let col = -1; col < 5; col += 1) {
+        ctx.fillStyle = `hsl(${12 + Math.random() * 8}, ${46 + Math.random() * 12}%, ${37 + Math.random() * 9}%)`;
+        ctx.fillRect(col * bw + (row % 2 ? bw / 2 : 0) + 2, row * bh + 2, bw - 4, bh - 4);
+      }
+    }
+    return finishTexture(new THREE.CanvasTexture(c), true);
+  }
+
+  // Tre ostacoli diversi, larghi quanto la pista: siepe, barriera a strisce e muretto
+  function buildObstacles() {
+    const span = TRACK_WIDTH - 0.9;
+    const white = std(0xf5f3ec, { roughness: 0.55 });
+    const red = std(0xd62828, { roughness: 0.45 });
+    const builders = [
+      (group) => {
+        const leaves = makeNoiseTexture({ base: "#2f6b2a", spots: ["#3d7f33", "#255a22", "#4a8f3c", "#1f4d1c"], count: 2200, minR: 1, maxR: 3.2 });
+        leaves.repeat.set(span / 1.6, 1);
+        const board = box(0.62, 0.26, span, white);
+        board.position.y = 0.13;
+        const brush = box(0.5, 0.6, span, std(0xffffff, { map: leaves, roughness: 1 }));
+        brush.position.y = 0.56;
+        group.add(board, brush);
+      },
+      (group) => {
+        const stripes = makeStripeTexture();
+        stripes.repeat.set(span / 1.6, 1);
+        const foot = box(0.5, 0.2, span, white);
+        foot.position.y = 0.1;
+        const plank = box(0.12, 0.66, span, std(0xffffff, { map: stripes, roughness: 0.6 }));
+        plank.position.y = 0.53;
+        group.add(foot, plank);
+      },
+      (group) => {
+        const bricks = makeBrickTexture();
+        bricks.repeat.set(span / 1.3, 2);
+        const wall = box(0.46, 0.76, span, std(0xffffff, { map: bricks, roughness: 0.9 }));
+        wall.position.y = 0.38;
+        const cap = box(0.58, 0.1, span, std(0xe6ded0, { roughness: 0.8 }));
+        cap.position.y = 0.81;
+        group.add(wall, cap);
+      },
+    ];
+    OBSTACLE_X.forEach((x, k) => {
+      const group = new THREE.Group();
+      builders[k % builders.length](group);
+      // ali laterali con il numero dell'ostacolo, leggibile da fuori e da dentro la pista
+      const signMat = new THREE.MeshBasicMaterial({ map: makeNumberTexture(k + 1, "#d62828") });
+      [-1, 1].forEach((side) => {
+        const z = side * (span / 2 + 0.3);
+        const wing = box(1.5, 1.7, 0.12, white);
+        wing.position.set(0, 0.85, z);
+        const top = box(1.62, 0.14, 0.2, red);
+        top.position.set(0, 1.76, z);
+        group.add(wing, top);
+        [-1, 1].forEach((face) => {
+          const sign = new THREE.Mesh(new THREE.PlaneGeometry(0.82, 0.82), signMat);
+          sign.position.set(0, 1.05, z + face * 0.065);
+          sign.rotation.y = face > 0 ? 0 : Math.PI;
+          group.add(sign);
+        });
+      });
+      group.position.x = x;
+      S.scene.add(group);
+    });
+  }
+
   function buildBoard() {
     S.board = makeBoard();
     const group = new THREE.Group();
@@ -898,6 +1005,9 @@
   const TAIL_ROOT = [-0.93, 1.47];
   const JOCKEY_Y = 1.66;
   const HOOF_GROUND = 0.014; // la superficie della pista è a 1,5 cm
+  const TAKEOFF_PHASE = 0.14; // fase della falcata allo stacco: posteriori in appoggio, pronti a spingere
+  const FRONT_TOUCH_PHASE = 0.31; // fase in cui il primo anteriore tocca terra
+  const FALL_DROP = 0.93; // di quanto scende il tronco quando il cavallo è a terra
 
   const angleOf = (a, b) => Math.atan2(b[1] - a[1], b[0] - a[0]);
   const distOf = (a, b) => Math.hypot(b[0] - a[0], b[1] - a[1]);
@@ -1121,7 +1231,8 @@
     return geo;
   }
 
-  // Criniera: fascia di crini adagiata sul lato destro del collo, dalla nuca al garrese
+  // Criniera: crini che ricadono dalla cresta del collo, dalla nuca al garrese. La falda lunga
+  // scende sul lato destro, una più corta sul sinistro le dà spessore.
   function maneGeo() {
     const frames = stationFrames(NECK);
     const cols = [];
@@ -1141,39 +1252,53 @@
         cols.push({ st, frame: { nx: -Math.sin(ang), ny: Math.cos(ang) } });
       }
     }
-    const rows = 3;
-    const positions = new Float32Array(cols.length * rows * 3);
-    const uvs = new Float32Array(cols.length * rows * 2);
+    const rows = 4;
+    const falls = [{ sign: 1, scale: 1 }, { sign: -1, scale: 0.42 }];
+    const count = cols.length * rows * falls.length;
+    const positions = new Float32Array(count * 3);
+    const uvs = new Float32Array(count * 2);
+    // per l'animazione: quanto ogni vertice è vicino alla punta, la sua colonna e il lato
+    const tip = new Float32Array(count);
+    const column = new Float32Array(count);
+    const side = new Float32Array(count);
+    const indices = [];
     const point = [0, 0, 0];
-    cols.forEach(({ st, frame }, c) => {
-      const along = c / (cols.length - 1);
-      const length = 0.08 + 0.12 * Math.sin(Math.PI * Math.min(1, along * 1.15));
-      const sweep = Math.min(1.3, length / ((st.d + st.w) / 2));
-      for (let r = 0; r < rows; r += 1) {
-        const k = r / (rows - 1);
-        sectionPoint(st, frame, sweep * k, 0.012, point);
-        const idx = c * rows + r;
-        positions[idx * 3] = point[0];
-        positions[idx * 3 + 1] = point[1];
-        positions[idx * 3 + 2] = point[2] + 0.004;
-        uvs[idx * 2] = along;
-        uvs[idx * 2 + 1] = 1 - k;
+    let v = 0;
+    falls.forEach(({ sign, scale }) => {
+      const first = v;
+      cols.forEach(({ st, frame }, c) => {
+        const along = c / (cols.length - 1);
+        const length = (0.09 + 0.13 * Math.sin(Math.PI * Math.min(1, along * 1.15))) * scale;
+        const sweep = Math.min(1.35, length / ((st.d + st.w) / 2));
+        for (let r = 0; r < rows; r += 1) {
+          const k = r / (rows - 1);
+          // le radici restano un po' sollevate dal collo: la criniera ha volume
+          sectionPoint(st, frame, sign * sweep * k, 0.012 + 0.012 * (1 - k), point);
+          positions[v * 3] = point[0];
+          positions[v * 3 + 1] = point[1];
+          positions[v * 3 + 2] = point[2] + sign * 0.004;
+          uvs[v * 2] = along;
+          uvs[v * 2 + 1] = 1 - k;
+          tip[v] = k;
+          column[v] = c;
+          side[v] = sign;
+          v += 1;
+        }
+      });
+      for (let c = 0; c < cols.length - 1; c += 1) {
+        for (let r = 0; r < rows - 1; r += 1) {
+          const a = first + c * rows + r;
+          const b = a + rows;
+          indices.push(a, a + 1, b, b, a + 1, b + 1);
+        }
       }
     });
-    const indices = [];
-    for (let c = 0; c < cols.length - 1; c += 1) {
-      for (let r = 0; r < rows - 1; r += 1) {
-        const a = c * rows + r;
-        const b = a + rows;
-        indices.push(a, a + 1, b, b, a + 1, b + 1);
-      }
-    }
     const geo = new THREE.BufferGeometry();
     geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
     geo.setAttribute("uv", new THREE.BufferAttribute(uvs, 2));
     geo.setIndex(indices);
     geo.computeVertexNormals();
-    geo.userData.rows = rows;
+    Object.assign(geo.userData, { tip, column, side });
     return geo;
   }
 
@@ -1200,6 +1325,8 @@
       const positions = new Float32Array(vertexCount * 3);
       const normals = new Float32Array(vertexCount * 3);
       const uvs = new Float32Array(vertexCount * 2);
+      // colori per vertice (mantello): chi non ne ha resta bianco, cioè del colore del materiale
+      const colors = prepared.some((geo) => geo.attributes.color) ? new Float32Array(vertexCount * 3).fill(1) : null;
       const indices = new Uint32Array(indexCount);
       let vo = 0;
       let io = 0;
@@ -1207,6 +1334,7 @@
         positions.set(geo.attributes.position.array, vo * 3);
         normals.set(geo.attributes.normal.array, vo * 3);
         if (geo.attributes.uv) uvs.set(geo.attributes.uv.array, vo * 2);
+        if (colors && geo.attributes.color) colors.set(geo.attributes.color.array, vo * 3);
         const src = geo.index.array;
         for (let k = 0; k < src.length; k += 1) indices[io + k] = src[k] + vo;
         vo += geo.attributes.position.count;
@@ -1217,6 +1345,7 @@
       merged.setAttribute("position", new THREE.BufferAttribute(positions, 3));
       merged.setAttribute("normal", new THREE.BufferAttribute(normals, 3));
       merged.setAttribute("uv", new THREE.BufferAttribute(uvs, 2));
+      if (colors) merged.setAttribute("color", new THREE.BufferAttribute(colors, 3));
       merged.setIndex(new THREE.BufferAttribute(indices, 1));
       meshes.forEach((m) => {
         group.remove(m);
@@ -1267,32 +1396,71 @@
     cyl.quaternion.setFromUnitVectors(_up, _dir.normalize());
   }
 
-  function makeCoatTexture(baseHex, dapple = 0) {
+  // Grana del pelo: una trama chiara e neutra (il colore arriva dai vertici) con peli sottili e,
+  // per i grigi pomellati, macchie tonde più chiare
+  function makeCoatDetailTexture(dapple = 0) {
     const size = 256;
     const c = makeCanvas(size, size);
     const ctx = c.getContext("2d");
-    ctx.fillStyle = `#${new THREE.Color(baseHex).getHexString()}`;
+    ctx.fillStyle = dapple > 0 ? "#e2e2e2" : "#f6f6f6";
     ctx.fillRect(0, 0, size, size);
-    // dorso leggermente più scuro (u≈0 e u≈1), ventre più chiaro (u≈0.5)
-    const grad = ctx.createLinearGradient(0, 0, size, 0);
-    grad.addColorStop(0, "rgba(0,0,0,0.20)");
-    grad.addColorStop(0.5, "rgba(255,255,255,0.10)");
-    grad.addColorStop(1, "rgba(0,0,0,0.20)");
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, size, size);
-    for (let i = 0; i < 2200; i += 1) {
-      ctx.fillStyle = Math.random() < 0.5 ? "rgba(0,0,0,0.07)" : "rgba(255,255,255,0.06)";
-      ctx.fillRect(Math.random() * size, Math.random() * size, 1 + Math.random() * 2, 1 + Math.random() * 3);
+    for (let i = 0; i < 2600; i += 1) {
+      ctx.fillStyle = Math.random() < 0.6 ? "rgba(0,0,0,0.06)" : "rgba(255,255,255,0.5)";
+      ctx.fillRect(Math.random() * size, Math.random() * size, 1, 2 + Math.random() * 4);
     }
     if (dapple > 0) {
-      for (let i = 0; i < 70; i += 1) {
-        ctx.fillStyle = `rgba(255,255,255,${0.1 * dapple})`;
+      for (let i = 0; i < 80; i += 1) {
+        const x = Math.random() * size;
+        const y = Math.random() * size;
+        const r = 6 + Math.random() * 9;
+        const spot = ctx.createRadialGradient(x, y, 1, x, y, r);
+        spot.addColorStop(0, `rgba(255,255,255,${0.55 * dapple})`);
+        spot.addColorStop(1, "rgba(255,255,255,0)");
+        ctx.fillStyle = spot;
         ctx.beginPath();
-        ctx.arc(Math.random() * size, Math.random() * size, 5 + Math.random() * 9, 0, Math.PI * 2);
+        ctx.arc(x, y, r, 0, Math.PI * 2);
         ctx.fill();
       }
     }
     return finishTexture(new THREE.CanvasTexture(c), true);
+  }
+
+  // Colora un pezzo di mantello vertice per vertice. shade riceve la posizione (nelle coordinate
+  // in cui il pezzo è modellato), la componente verticale della normale e il colore da riempire.
+  const _paint = new THREE.Color();
+  function paintCoat(geometry, shade) {
+    if (!geometry.attributes.normal) geometry.computeVertexNormals();
+    const pos = geometry.attributes.position;
+    const nor = geometry.attributes.normal;
+    const colors = new Float32Array(pos.count * 3);
+    for (let i = 0; i < pos.count; i += 1) {
+      shade(pos.getX(i), pos.getY(i), pos.getZ(i), nor.getY(i), _paint);
+      colors[i * 3] = _paint.r;
+      colors[i * 3 + 1] = _paint.g;
+      colors[i * 3 + 2] = _paint.b;
+    }
+    geometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+    return geometry;
+  }
+
+  // Avvicina le normali di un muscolo a quelle del tronco su cui poggia: dove le due superfici si
+  // compenetrano la luce non cambia più di colpo e il muscolo sembra parte del corpo, non un pezzo
+  // aggiunto. zShift porta la z del pezzo (modellato sul piano della zampa) nelle coordinate del tronco.
+  function blendIntoTrunk(geometry, weight, zShift) {
+    const pos = geometry.attributes.position;
+    const nor = geometry.attributes.normal;
+    const x0 = TRUNK[0].x;
+    const x1 = TRUNK[TRUNK.length - 1].x;
+    for (let i = 0; i < pos.count; i += 1) {
+      const st = trunkAt(clamp(pos.getX(i), x0, x1));
+      const d = Math.max(st.d, 0.05);
+      const w = Math.max(st.w, 0.05);
+      // normale dell'ellisse del tronco nel punto più vicino
+      _v1.set(0, (pos.getY(i) - st.y) / (d * d), (pos.getZ(i) + zShift) / (w * w)).normalize();
+      _v2.set(nor.getX(i), nor.getY(i), nor.getZ(i)).lerp(_v1, weight).normalize();
+      nor.setXYZ(i, _v2.x, _v2.y, _v2.z);
+    }
+    return geometry;
   }
 
   // Ciocche di criniera/coda: pennellate opache su fondo trasparente (bordo frastagliato via alphaTest)
@@ -1328,15 +1496,47 @@
     const laneColor = new THREE.Color(runner.color.base);
     const v = (x, y, z) => new THREE.Vector3(x, y, z);
 
+    const bodyColor = new THREE.Color(coat.body);
+    const pointsColor = new THREE.Color(coat.points);
+    const muzzleColor = new THREE.Color(coat.muzzle);
+    const sockColor = new THREE.Color(0xf3efe7);
+    // un solo materiale per tutto il mantello: il colore cambia da vertice a vertice (estremità,
+    // balzane, muso), la trama dà la grana del pelo e il riflesso è quello morbido e radente del
+    // pelo corto, non la lucentezza "da plastica"
     const coatMat = new THREE.MeshPhysicalMaterial({
-      map: makeCoatTexture(coat.body, coat.dapple),
-      roughness: 0.5,
+      map: makeCoatDetailTexture(coat.dapple),
+      vertexColors: true,
+      roughness: 0.6,
       metalness: 0,
-      clearcoat: 0.3,
-      clearcoatRoughness: 0.55,
+      sheen: 0.3,
+      sheenRoughness: 0.6,
+      sheenColor: bodyColor.clone().lerp(new THREE.Color(0xffffff), 0.6),
     });
-    const pointsMat = std(coat.points, { roughness: 0.62 });
+    const grain = rnd() * 10;
+    // lieve variazione naturale del colore lungo il corpo
+    const mottle = (x, y, z) => 1 + 0.045 * Math.sin(x * 8.3 + grain) * Math.sin(y * 6.7 + z * 5.1 + grain * 2);
+    // Mantello nelle coordinate del tronco: le estremità (scure nei bai, grigie nei grigi) sfumano
+    // dal ginocchio e dal garretto in giù, il dorso è appena più scuro del ventre. sockTop è
+    // l'altezza della balzana bianca, 0 se la zampa non ne ha.
+    const shadeBody = (sockTop = 0) => (x, y, z, ny, out) => {
+      out.copy(bodyColor).lerp(pointsColor, 1 - smoothstep(y, 0.5, 0.86));
+      out.multiplyScalar((1 - 0.07 * Math.max(0, ny) + 0.05 * Math.max(0, -ny)) * mottle(x, y, z));
+      if (sockTop > 0) {
+        const edge = sockTop + 0.018 * Math.sin(z * 55 + x * 37);
+        out.lerp(sockColor, 1 - smoothstep(y, edge - 0.025, edge + 0.025));
+      }
+    };
+    const shadeTrunk = shadeBody();
+    const shadeNeck = (x, y, z, ny, out) => shadeTrunk(x + NECK_BASE[0], y + NECK_BASE[1], z, ny, out);
+    // testa: il muso sfuma verso il colore della pelle; orecchie con la punta più scura
+    const shadeHead = (x, y, z, ny, out) => {
+      out.copy(bodyColor).lerp(muzzleColor, smoothstep(x, 0.4, 0.62)).multiplyScalar(mottle(x, y, z));
+    };
+    const shadeEar = (x, y, z, ny, out) => {
+      out.copy(bodyColor).lerp(pointsColor, 0.6 * smoothstep(y, 0.03, 0.12));
+    };
     const muzzleMat = std(coat.muzzle, { roughness: 0.8 });
+    const glintMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
     const hairMat = new THREE.MeshStandardMaterial({ map: makeHairTexture(coat.mane), alphaTest: 0.5, side: THREE.DoubleSide, roughness: 0.9 });
     const tailMat = std(coat.mane, { roughness: 0.9 });
     const hoofMat = std(0x2a2421, { roughness: 0.45 });
@@ -1355,12 +1555,12 @@
     root.add(body);
 
     // tronco e garrese
-    body.add(mesh(organicLoft(TRUNK, 26), coatMat));
-    body.add(mesh(ellipsoidGeo(0.2, 0.075, 0.085, 0.5, 1.555), coatMat));
+    body.add(mesh(paintCoat(organicLoft(TRUNK, 26), shadeTrunk), coatMat));
+    body.add(mesh(paintCoat(ellipsoidGeo(0.2, 0.075, 0.085, 0.5, 1.555), shadeTrunk), coatMat));
 
     // collo con criniera
     const neck = jointGroup(body, NECK_BASE);
-    neck.add(mesh(organicLoft(NECK, 22), coatMat));
+    neck.add(mesh(paintCoat(organicLoft(NECK, 22), shadeNeck), coatMat));
     const mane = new THREE.Mesh(maneGeo(), hairMat);
     mane.castShadow = true;
     mane.userData.keep = true;
@@ -1370,24 +1570,27 @@
     // testa
     const head = jointGroup(neck, HEAD_POLL);
     head.rotation.z = HEAD_REST;
-    head.add(mesh(organicLoft(HEAD, 20), coatMat));
+    head.add(mesh(paintCoat(organicLoft(HEAD, 20), shadeHead), coatMat));
     head.add(mesh(ellipsoidGeo(0.05, 0.05, 0.068, 0.585, -0.08, 0, 12), muzzleMat));
     const ears = [];
     const bits = [];
     [-1, 1].forEach((side) => {
+      // occhio con palpebra e un punto di luce, che lo fa sembrare vivo
       head.add(mesh(ellipsoidGeo(0.03, 0.027, 0.02, 0.1, 0.035, side * 0.104, 10), eyeMat));
+      head.add(mesh(paintCoat(ellipsoidGeo(0.038, 0.015, 0.02, 0.09, 0.058, side * 0.099, 10), shadeHead), coatMat));
+      head.add(mesh(ellipsoidGeo(0.007, 0.007, 0.004, 0.112, 0.043, side * 0.122, 6), glintMat, { shadow: false }));
       head.add(mesh(ellipsoidGeo(0.028, 0.018, 0.012, 0.6, -0.028, side * 0.056, 8), darkMat));
       const ear = jointGroup(head, [0.015, 0.085]);
       ear.position.z = side * 0.056;
       ear.rotation.x = side * 0.28;
       const tip = [0.16 * Math.cos(2.45), 0.16 * Math.sin(2.45)];
-      ear.add(mesh(organicLoft([
+      ear.add(mesh(paintCoat(organicLoft([
         { x: 0, y: 0, d: 0.03, w: 0.018 },
         { x: tip[0] * 0.25, y: tip[1] * 0.25, d: 0.04, w: 0.016 },
         { x: tip[0] * 0.6, y: tip[1] * 0.6, d: 0.032, w: 0.012 },
         { x: tip[0] * 0.9, y: tip[1] * 0.9, d: 0.012, w: 0.006 },
         { x: tip[0], y: tip[1], d: 0.003, w: 0.002 },
-      ], 10), coatMat));
+      ], 10), shadeEar), coatMat));
       ears.push(ear);
       // briglia: montanti e anelli del morso
       head.add(limb(v(0.02, -0.07, side * 0.103), v(0.5, -0.1, side * 0.079), 0.008, leatherMat));
@@ -1427,17 +1630,29 @@
     mergeStatic(head);
 
     // zampe anteriori: scapola, omero, avambraccio, stinco, piede (nodello, pastorale, zoccolo)
-    const socks = [0, 1, 2, 3].map(() => rnd() < 0.3);
+    // balzane: altezza del bianco su ogni zampa (0 = nessuna), dalla corona a metà stinco
+    const socks = [0, 1, 2, 3].map(() => (rnd() < 0.3 ? 0.27 + rnd() * 0.24 : 0));
     const lead = rnd() < 0.5 ? -1 : 1; // galoppo a sinistra o a destra
-    const leadOffsets = (side, front) => {
+    // Momento dell'appoggio di ogni zampa (frazione del ciclo) nelle quattro andature. "leading" è
+    // il lato del galoppo. I valori sono scelti perché passando da un'andatura all'altra ogni zampa
+    // debba spostarsi il meno possibile: trotto = bipedi diagonali, passo = un piede ogni quarto di ciclo.
+    const gaitOffsets = (side, front) => {
       const leading = side === lead;
-      if (front) return leading ? 0.42 : 0.31;
-      return leading ? 0.1 : 0;
+      if (front) {
+        return leading
+          ? { gallop: 0.42, canter: 0.44, trot: 0.72, walk: 0.595 }
+          : { gallop: 0.31, canter: 0.22, trot: 0.22, walk: 0.095 };
+      }
+      return leading
+        ? { gallop: 0.1, canter: 0.22, trot: 0.22, walk: 0.345 }
+        : { gallop: 0, canter: 0, trot: -0.28, walk: -0.155 };
     };
 
     function buildFrontLeg(side, sock) {
       const j = FRONT_JOINTS;
-      const lowerMat = sock ? whiteMat : pointsMat;
+      // ogni pezzo viene colorato nelle coordinate di riposo, prima di essere agganciato al suo snodo
+      const shade = shadeBody(sock);
+      const coatPart = (group, origin, geometry, z) => part(group, origin, paintCoat(geometry, shade), coatMat, z);
       const g0 = jointGroup(body, j.s0);
       g0.position.z = side * FRONT_Z;
       const g1 = jointGroup(g0, j.p1, j.s0);
@@ -1445,52 +1660,52 @@
       const g3 = jointGroup(g2, j.knee, j.elbow);
       const g4 = jointGroup(g3, j.fetlock, j.knee);
       // muscoli della spalla: affiorano appena dal torace
-      part(g0, j.s0, organicLoft([
+      coatPart(g0, j.s0, blendIntoTrunk(organicLoft([
         { x: 0.5, y: 1.55, d: 0.04, w: 0.03 },
         { x: 0.54, y: 1.47, d: 0.12, w: 0.06 },
         { x: 0.62, y: 1.37, d: 0.15, w: 0.066 },
         { x: 0.71, y: 1.27, d: 0.14, w: 0.066 },
         { x: 0.79, y: 1.19, d: 0.085, w: 0.056 },
         { x: 0.82, y: 1.15, d: 0.02, w: 0.02 },
-      ], 16), coatMat);
+      ], 16), 0.7, side * FRONT_Z));
       // braccio e tricipite
-      part(g1, j.p1, organicLoft([
+      coatPart(g1, j.p1, blendIntoTrunk(organicLoft([
         { x: 0.84, y: 1.25, d: 0.04, w: 0.04 },
         { x: 0.81, y: 1.2, d: 0.105, w: 0.08 },
         { x: 0.73, y: 1.12, d: 0.145, w: 0.09, off: -0.025 },
         { x: 0.64, y: 1.03, d: 0.12, w: 0.08, off: -0.015 },
         { x: 0.585, y: 0.975, d: 0.075, w: 0.065 },
         { x: 0.56, y: 0.95, d: 0.025, w: 0.025 },
-      ], 16), coatMat);
+      ], 16), 0.4, side * FRONT_Z));
       // avambraccio muscoloso in alto, sottile verso il ginocchio; punta del gomito
-      part(g2, j.elbow, organicLoft([
+      coatPart(g2, j.elbow, organicLoft([
         { x: 0.575, y: 1.05, d: 0.06, w: 0.06 },
         { x: 0.58, y: 0.98, d: 0.085, w: 0.072, off: 0.008 },
         { x: 0.585, y: 0.86, d: 0.08, w: 0.066, off: 0.012 },
         { x: 0.592, y: 0.73, d: 0.063, w: 0.054, off: 0.006 },
         { x: 0.598, y: 0.61, d: 0.05, w: 0.045 },
         { x: 0.6, y: 0.545, d: 0.048, w: 0.044 },
-      ], 14), coatMat);
-      part(g2, j.elbow, ellipsoidGeo(0.045, 0.055, 0.045, 0.535, 0.985), coatMat);
+      ], 14));
+      coatPart(g2, j.elbow, ellipsoidGeo(0.045, 0.055, 0.045, 0.535, 0.985));
       // ginocchio piatto e stinco con i tendini dietro
-      part(g3, j.knee, ellipsoidGeo(0.056, 0.062, 0.05, 0.602, 0.535), pointsMat);
-      part(g3, j.knee, ellipsoidGeo(0.03, 0.035, 0.03, 0.565, 0.545, 0, 10), pointsMat);
-      part(g3, j.knee, organicLoft([
+      coatPart(g3, j.knee, ellipsoidGeo(0.056, 0.062, 0.05, 0.602, 0.535));
+      coatPart(g3, j.knee, ellipsoidGeo(0.03, 0.035, 0.03, 0.565, 0.545, 0, 10));
+      coatPart(g3, j.knee, organicLoft([
         { x: 0.602, y: 0.52, d: 0.05, w: 0.044 },
         { x: 0.6, y: 0.47, d: 0.043, w: 0.038, off: -0.006 },
         { x: 0.6, y: 0.36, d: 0.04, w: 0.034, off: -0.008 },
         { x: 0.6, y: 0.27, d: 0.046, w: 0.038, off: -0.006 },
         { x: 0.6, y: 0.235, d: 0.04, w: 0.036 },
-      ], 12), pointsMat);
+      ], 12));
       // nodello, pastorale e zoccolo
-      part(g4, j.fetlock, ellipsoidGeo(0.058, 0.06, 0.048, 0.597, 0.235), lowerMat);
-      part(g4, j.fetlock, ellipsoidGeo(0.028, 0.026, 0.026, 0.555, 0.205, 0, 8), lowerMat);
-      part(g4, j.fetlock, organicLoft([
+      coatPart(g4, j.fetlock, ellipsoidGeo(0.058, 0.06, 0.048, 0.597, 0.235));
+      coatPart(g4, j.fetlock, ellipsoidGeo(0.028, 0.026, 0.026, 0.555, 0.205, 0, 8));
+      coatPart(g4, j.fetlock, organicLoft([
         { x: 0.6, y: 0.24, d: 0.046, w: 0.042 },
         { x: 0.635, y: 0.17, d: 0.04, w: 0.039 },
         { x: 0.665, y: 0.11, d: 0.045, w: 0.045 },
         { x: 0.672, y: 0.095, d: 0.04, w: 0.04 },
-      ], 12), lowerMat);
+      ], 12));
       part(g4, j.fetlock, hoofGeo(0.69), hoofMat);
       [g0, g1, g2, g3, g4].forEach(mergeStatic);
       return {
@@ -1499,63 +1714,63 @@
         g0, g1, g2, g3, g4,
         groundX: j.ground[0],
         bias: 0.02,
-        lift: 0.4,
-        offset: leadOffsets(side, true),
+        offsets: gaitOffsets(side, true),
       };
     }
 
     // zampe posteriori: coscia e muscoli della natica, gamba, stinco, piede
     function buildHindLeg(side, sock) {
       const j = HIND_JOINTS;
-      const lowerMat = sock ? whiteMat : pointsMat;
+      const shade = shadeBody(sock);
+      const coatPart = (group, origin, geometry, z) => part(group, origin, paintCoat(geometry, shade), coatMat, z);
       const g1 = jointGroup(body, j.hip);
       g1.position.z = side * HIND_Z;
       const g2 = jointGroup(g1, j.stifle, j.hip);
       const g3 = jointGroup(g2, j.hock, j.stifle);
       const g4 = jointGroup(g3, j.fetlock, j.hock);
-      part(g1, j.hip, organicLoft([
+      coatPart(g1, j.hip, blendIntoTrunk(organicLoft([
         { x: -0.47, y: 1.56, d: 0.05, w: 0.05 },
         { x: -0.5, y: 1.47, d: 0.19, w: 0.12 },
         { x: -0.48, y: 1.32, d: 0.235, w: 0.15 },
         { x: -0.42, y: 1.16, d: 0.2, w: 0.14 },
         { x: -0.34, y: 1.04, d: 0.12, w: 0.11 },
         { x: -0.3, y: 0.98, d: 0.045, w: 0.05 },
-      ], 18), coatMat, -side * 0.05);
-      part(g1, j.hip, organicLoft([
+      ], 18), 0.6, side * (HIND_Z - 0.05)), -side * 0.05);
+      coatPart(g1, j.hip, blendIntoTrunk(organicLoft([
         { x: -0.85, y: 1.44, d: 0.04, w: 0.05 },
         { x: -0.86, y: 1.35, d: 0.1, w: 0.11 },
         { x: -0.8, y: 1.2, d: 0.115, w: 0.115 },
         { x: -0.72, y: 1.06, d: 0.1, w: 0.1 },
         { x: -0.64, y: 0.94, d: 0.075, w: 0.08 },
         { x: -0.6, y: 0.89, d: 0.03, w: 0.04 },
-      ], 16), coatMat, -side * 0.07);
+      ], 16), 0.6, side * (HIND_Z - 0.07)), -side * 0.07);
       // gamba con il muscolo dietro: parte da dentro la coscia, così la grassella non sporge
-      part(g2, j.stifle, organicLoft([
+      coatPart(g2, j.stifle, organicLoft([
         { x: -0.29, y: 1.06, d: 0.04, w: 0.045, z: -side * 0.05 },
         { x: -0.32, y: 0.96, d: 0.105, w: 0.08, off: -0.025, z: -side * 0.022 },
         { x: -0.41, y: 0.84, d: 0.115, w: 0.08, off: -0.045 },
         { x: -0.51, y: 0.71, d: 0.085, w: 0.063, off: -0.028 },
         { x: -0.59, y: 0.61, d: 0.06, w: 0.05, off: -0.008 },
         { x: -0.625, y: 0.565, d: 0.045, w: 0.045 },
-      ], 14), coatMat);
+      ], 14));
       // garretto, punta del garretto e stinco
-      part(g3, j.hock, ellipsoidGeo(0.062, 0.07, 0.05, -0.625, 0.585), pointsMat);
-      part(g3, j.hock, ellipsoidGeo(0.03, 0.042, 0.028, -0.68, 0.628, 0, 10), coatMat);
-      part(g3, j.hock, organicLoft([
+      coatPart(g3, j.hock, ellipsoidGeo(0.062, 0.07, 0.05, -0.625, 0.585));
+      coatPart(g3, j.hock, ellipsoidGeo(0.03, 0.042, 0.028, -0.68, 0.628, 0, 10));
+      coatPart(g3, j.hock, organicLoft([
         { x: -0.62, y: 0.57, d: 0.052, w: 0.042 },
         { x: -0.615, y: 0.5, d: 0.046, w: 0.037, off: -0.008 },
         { x: -0.607, y: 0.37, d: 0.042, w: 0.034, off: -0.009 },
         { x: -0.6, y: 0.275, d: 0.046, w: 0.037, off: -0.006 },
         { x: -0.6, y: 0.235, d: 0.04, w: 0.035 },
-      ], 12), pointsMat);
-      part(g4, j.fetlock, ellipsoidGeo(0.056, 0.058, 0.046, -0.603, 0.235), lowerMat);
-      part(g4, j.fetlock, ellipsoidGeo(0.027, 0.025, 0.025, -0.645, 0.205, 0, 8), lowerMat);
-      part(g4, j.fetlock, organicLoft([
+      ], 12));
+      coatPart(g4, j.fetlock, ellipsoidGeo(0.056, 0.058, 0.046, -0.603, 0.235));
+      coatPart(g4, j.fetlock, ellipsoidGeo(0.027, 0.025, 0.025, -0.645, 0.205, 0, 8));
+      coatPart(g4, j.fetlock, organicLoft([
         { x: -0.6, y: 0.24, d: 0.045, w: 0.041 },
         { x: -0.567, y: 0.17, d: 0.039, w: 0.038 },
         { x: -0.538, y: 0.11, d: 0.044, w: 0.044 },
         { x: -0.53, y: 0.095, d: 0.039, w: 0.039 },
-      ], 12), lowerMat);
+      ], 12));
       part(g4, j.fetlock, hoofGeo(-0.515), hoofMat);
       [g1, g2, g3, g4].forEach(mergeStatic);
       return {
@@ -1564,8 +1779,7 @@
         g1, g2, g3, g4,
         groundX: j.ground[0],
         bias: 0.12,
-        lift: 0.3,
-        offset: leadOffsets(side, false),
+        offsets: gaitOffsets(side, false),
       };
     }
     // ordine: anteriore sinistra, anteriore destra, posteriore sinistra, posteriore destra
@@ -1704,9 +1918,31 @@
       x: START_X,
       prevX: START_X,
       speed: 0,
+      accel: 0,
       coolSpeed: null,
       lateral: 0,
+      jumpU: -1,
+      lift: 0,
+      touchdown: false,
     };
+  }
+
+  // Punto del salto in cui si trova il cavallo: 0 allo stacco, 1 all'atterraggio, -1 fuori dal salto
+  function jumpAt(x) {
+    for (let k = 0; k < OBSTACLE_X.length; k += 1) {
+      const u = (x - OBSTACLE_X[k] + JUMP_TAKEOFF) / JUMP_LENGTH;
+      if (u > 0 && u < 1) return u;
+    }
+    return -1;
+  }
+
+  // Metri che mancano al prossimo stacco
+  function takeoffDistance(x) {
+    for (let k = 0; k < OBSTACLE_X.length; k += 1) {
+      const d = OBSTACLE_X[k] - JUMP_TAKEOFF - x;
+      if (d > 0) return d;
+    }
+    return Infinity;
   }
 
   // Cinematica inversa a due segmenti nel piano sagittale: angolo del primo segmento
@@ -1770,38 +2006,122 @@
   }
 
   /*
-   * Galoppo trasverso a quattro tempi: posteriore esterno, posteriore interno, anteriore esterno,
-   * anteriore interno, poi la sospensione con le zampe raccolte. In appoggio lo zoccolo resta
-   * fermo sul terreno (scorre all'indietro rispetto al corpo); in volo il nodello descrive un arco
-   * mentre ginocchio/garretto si flettono. La cinematica inversa ricava gli angoli delle articolazioni.
+   * Andature e dinamica. Il cavallo cambia andatura con la velocità, come uno vero: passo (quattro
+   * tempi, un piede alla volta), trotto (bipedi diagonali), piccolo galoppo (tre tempi) e galoppo
+   * disteso (quattro tempi: posteriore esterno, posteriore interno, anteriore esterno, anteriore
+   * interno, poi la sospensione con le zampe raccolte). In ogni andatura lo zoccolo in appoggio
+   * resta fermo sul terreno (scorre all'indietro rispetto al corpo); in volo il nodello descrive
+   * un arco mentre ginocchio e garretto si flettono. La cinematica inversa ricava gli angoli delle
+   * articolazioni. La postura segue l'accelerazione: in frenata il cavallo si siede sui posteriori
+   * e alza la testa mentre il fantino si raddrizza; quando spinge si distende in avanti.
+   *
+   * Sugli ostacoli il tronco segue un arco che dipende solo dalla posizione: gli anteriori si
+   * raccolgono sotto il petto, i posteriori spingono e poi si ripiegano, e all'atterraggio toccano
+   * terra per primi gli anteriori. Dopo il salto possono arrivare gli imprevisti (runner.incident):
+   * rallentamento, scivolata con i posteriori che partono, caduta con il cavallo che finisce a terra.
    */
   function animateHorse(h, dt, t) {
     const speed = h.speed;
+    const accel = h.accel;
     const amp = clamp(speed / 16, 0, 1);
     const gait = smoothstep(speed, 0.3, 3.5);
-    const idle = 1 - gait;
-    const stride = h.runner.strideScale || 1;
-    const freq = (1.45 + 0.06 * speed) / Math.sqrt(stride); // ~2,4 falcate al secondo a 16 m/s
-    h.phase += dt * freq * smoothstep(speed, 0.2, 1.2);
-    const cyc = frac(h.phase);
-    const duty = clamp(0.5 - 0.018 * speed, 0.2, 0.5);
-    const sweep = Math.min((speed * duty) / freq, 1.12);
+    const moving = smoothstep(speed, 0.05, 0.6);
+    const idle = 1 - smoothstep(speed, 0.15, 1.2);
+    const brake = smoothstep(-accel, 1.5, 7);
+    const drive = smoothstep(accel, 1.5, 6);
     const seed = h.seed;
 
-    // tronco: in corsa si abbassa, si solleva nella sospensione e beccheggia sugli appoggi
-    const bodyY = HOOF_GROUND - 0.07 * amp + 0.045 * amp * Math.cos(TAU * (cyc - 0.8)) + idle * 0.006 * Math.sin(t * 1.7 + seed);
-    const pitch = 0.055 * amp * Math.cos(TAU * (cyc - 0.13));
+    // andatura in base alla velocità; con una spinta forte (cancelletti, ripartenza) è subito galoppo
+    const trotting = smoothstep(speed, 1.5, 2.4);
+    const cantering = Math.max(smoothstep(speed, 4, 5.4), smoothstep(accel, 3, 6) * smoothstep(speed, 0.2, 1));
+    const galloping = smoothstep(speed, 6.5, 10.5);
+    const stride = h.runner.strideScale || 1;
+    // falcate al secondo: circa 1 al passo, 1,6 al trotto, 2,6 al galoppo disteso
+    const freq = lerp(0.55 + 0.3 * speed, 1.5 + 0.062 * speed, Math.max(trotting, cantering)) / Math.sqrt(stride);
+    // frazione del ciclo con lo zoccolo a terra: lunga al passo, breve al galoppo
+    const gallopDuty = clamp(0.5 - 0.018 * speed, 0.2, 0.36);
+    const duty = lerp(lerp(0.62, 0.42, trotting), lerp(0.36, gallopDuty, galloping), cantering);
+
+    // salto: arco, beccheggio e quanto le zampe lasciano il galoppo per la posa di volo
+    const ju = jumpAt(h.x);
+    const jumping = ju >= 0;
+    let lift = 0;
+    let jumpPitch = 0;
+    let tuckFront = 0;
+    let tuckHind = 0;
+    if (jumping) {
+      lift = JUMP_HEIGHT * Math.sin(Math.PI * ju);
+      jumpPitch = 0.24 * Math.sin(TAU * ju);
+      tuckFront = smoothstep(ju, 0.02, 0.16) * (1 - smoothstep(ju, 0.78, 0.98));
+      tuckHind = smoothstep(ju, 0.16, 0.3) * (1 - smoothstep(ju, 0.86, 1));
+    }
+    const air = Math.max(tuckFront, tuckHind);
+    h.touchdown = jumping && h.jumpU < 0.9 && ju >= 0.9;
+    h.lift = lift;
+
+    // imprevisto in corso dopo un salto
+    const incident = h.runner.incident || null;
+    const incidentTime = incident ? incident.time : 0;
+    const incidentSide = incident && incident.side < 0 ? -1 : 1;
+    const level = incident ? incident.level : 0;
+    const fall = incident && incident.type === "fall" ? level : 0;
+    const slip = incident && incident.type === "slip" ? level : 0;
+    const slow = incident && incident.type === "slow" ? level : 0;
+
+    // falcata: avvicinandosi all'ostacolo il cavallo aggiusta il passo per staccare con i posteriori
+    // in appoggio; al culmine la fase viene riallineata perché tocchino terra per primi gli anteriori
+    let rate = freq * moving;
+    const ahead = takeoffDistance(h.x);
+    if (ahead < 11 && speed > 6) {
+      const advance = (freq * ahead) / speed;
+      const error = TAKEOFF_PHASE - (h.phase + advance);
+      rate *= clamp(1 + (error - Math.round(error)) / Math.max(advance, 0.3), 0.72, 1.38);
+    }
+    h.phase += dt * rate;
+    if (jumping && h.jumpU < 0.5 && ju >= 0.5 && speed > 1) {
+      const untilTouch = (0.4 * JUMP_LENGTH) / speed;
+      h.phase = Math.floor(h.phase) + frac(FRONT_TOUCH_PHASE - freq * untilTouch);
+    }
+    h.jumpU = ju;
+    const cyc = frac(h.phase);
+    const sweep = Math.min((speed * duty) / freq, 1.3);
+
+    // quanto si alza lo zoccolo in volo, quanto si piegano ginocchio e garretto, quanto cede il nodello
+    const liftFront = lerp(lerp(0.05, 0.15, trotting), Math.max(0.15, 0.4 * amp), cantering) * moving;
+    const liftHind = lerp(lerp(0.04, 0.11, trotting), Math.max(0.11, 0.3 * amp), cantering) * moving;
+    const foldFront = lerp(lerp(0.5, 0.95, trotting), Math.max(0.8, 1.8 * amp), cantering);
+    const foldHind = lerp(lerp(0.4, 0.6, trotting), Math.max(0.5, 0.85 * amp), cantering);
+    const give = clamp(speed / 12, 0.15, 1);
+
+    // tronco: al galoppo si abbassa, si solleva nella sospensione e beccheggia sugli appoggi; al
+    // trotto rimbalza due volte per falcata; in frenata si siede sui posteriori. Sul salto segue
+    // l'arco, nella scivolata cede dietro, nella caduta scende fino a terra
+    const gallopBob = 0.045 * amp * Math.cos(TAU * (cyc - 0.8));
+    const trotBob = 0.02 * Math.cos(2 * TAU * (cyc - 0.18)) * moving;
+    const walkBob = 0.006 * Math.cos(2 * TAU * cyc) * moving;
+    const bob = lerp(lerp(walkBob, trotBob, trotting), gallopBob, cantering) * (1 - air);
+    const bodyY = HOOF_GROUND - 0.07 * amp - 0.025 * brake + bob + lift - 0.16 * slip - FALL_DROP * fall + idle * 0.006 * Math.sin(t * 1.7 + seed);
+    const fallPitch = (incident && incident.rising ? 0.2 : -0.3) * Math.sin(Math.PI * fall);
+    const gallopPitch = 0.055 * amp * Math.cos(TAU * (cyc - 0.13)) * cantering;
+    const walkPitch = 0.008 * Math.cos(2 * TAU * (cyc - 0.1)) * moving * (1 - trotting);
+    const posture = 0.05 * brake - 0.025 * drive;
+    const pitch = (gallopPitch + walkPitch) * (1 - air) + jumpPitch + posture + 0.13 * slip + fallPitch;
     h.body.position.y = bodyY;
     h.body.rotation.z = pitch;
+    h.body.rotation.x = incidentSide * 0.3 * fall + 0.14 * slip * Math.sin(incidentTime * 14);
     const cp = Math.cos(pitch);
     const sp = Math.sin(pitch);
 
     for (let i = 0; i < 4; i += 1) {
       const leg = h.legs[i];
       const R = leg.rest;
-      const groundX = leg.groundX + leg.bias * amp;
-      const p = frac(cyc - leg.offset);
-      const psiLift = R.psi - 0.3 * amp;
+      // momento dell'appoggio nel ciclo, secondo l'andatura
+      const o = leg.offsets;
+      const offset = lerp(lerp(o.walk, o.trot, trotting), lerp(o.canter, o.gallop, galloping), cantering);
+      // in frenata le zampe puntano in avanti; nella scivolata i posteriori partono all'indietro
+      const groundX = leg.groundX + leg.bias * amp + (leg.front ? 0.06 : 0.14) * brake - (leg.front ? 0 : 0.34 * slip);
+      const p = frac(cyc - offset);
+      const psiLift = R.psi - 0.3 * give;
       let rx;
       let ry;
       let mid;
@@ -1810,7 +2130,7 @@
       if (p < duty) {
         // appoggio: lo zoccolo scorre all'indietro, il nodello cede sotto il carico e poi si stacca
         const s = p / duty;
-        const psi = R.psi + amp * (0.34 * Math.sin(Math.PI * s) - 0.3 * smoothstep(s, 0.55, 1));
+        const psi = R.psi + give * (0.34 * Math.sin(Math.PI * s) - 0.3 * smoothstep(s, 0.55, 1));
         rx = groundX + sweep * (0.5 - s) + R.lf * Math.cos(psi);
         ry = HOOF_GROUND + R.lf * Math.sin(psi);
         footAngle = psi + Math.PI - pitch;
@@ -1824,38 +2144,79 @@
         const tdX = groundX + sweep / 2 + R.lf * Math.cos(R.psi);
         const tdY = HOOF_GROUND + R.lf * Math.sin(R.psi);
         rx = lerp(loX, tdX, s * s * (3 - 2 * s));
-        ry = lerp(loY, tdY, s) + leg.lift * amp * softPow(Math.sin(Math.PI * s), 1.2);
+        ry = lerp(loY, tdY, s) + (leg.front ? liftFront : liftHind) * softPow(Math.sin(Math.PI * s), 1.2);
         const fold = softPow(Math.sin(Math.PI * Math.min(1, s / 0.88)), 1.5);
-        mid = leg.front ? R.knee + 1.8 * amp * fold : R.hock + 0.85 * amp * fold;
+        mid = leg.front ? R.knee + foldFront * fold : R.hock + foldHind * fold;
       }
       // dal riferimento del terreno a quello del tronco, che rimbalza e beccheggia
       const by = ry - bodyY;
-      const fx = rx * cp + by * sp;
-      const fy = -rx * sp + by * cp;
+      let fx = rx * cp + by * sp;
+      let fy = -rx * sp + by * cp;
+
+      // in volo sull'ostacolo (nel riferimento del tronco): anteriori raccolti sotto il petto e poi
+      // distesi in avanti per atterrare; posteriori ripiegati dietro e poi richiamati sotto il corpo
+      const tuck = leg.front ? tuckFront : tuckHind;
+      if (tuck > 0) {
+        const stagger = i % 2 ? 0.05 : -0.05;
+        let jx;
+        let jy;
+        let jm;
+        if (leg.front) {
+          const reach = smoothstep(ju, 0.6, 0.94);
+          jx = lerp(0.86, 1.15, reach) + stagger;
+          jy = lerp(0.66, 0.34, reach);
+          jm = R.knee + lerp(2.0, 0.1, reach);
+        } else {
+          const gather = smoothstep(ju, 0.66, 0.98);
+          jx = lerp(-1.05, -0.45, gather) + stagger;
+          jy = lerp(0.85, 0.45, gather);
+          jm = R.hock + lerp(0.9, 0.5, gather);
+        }
+        fx = lerp(fx, jx, tuck);
+        fy = lerp(fy, jy, tuck);
+        mid = lerp(mid, jm, tuck);
+      }
+      // a terra dopo una caduta: anteriori distesi in avanti, posteriori ripiegati sotto il corpo
+      if (fall > 0) {
+        fx = lerp(fx, leg.front ? (i % 2 ? 1.28 : 1.18) : -0.31, fall);
+        fy = lerp(fy, leg.front ? 1.04 : 1.09, fall);
+        mid = lerp(mid, leg.front ? R.knee + (i % 2 ? 0.05 : 0.5) : R.hock + 2.08, fall);
+      }
+
       const a3 = leg.front ? poseFrontLeg(leg, fx, fy, mid, gait) : poseHindLeg(leg, fx, fy, mid);
       if (swing >= 0) {
         const fold = softPow(Math.sin(Math.PI * Math.min(1, swing / 0.8)), 1.4);
-        footAngle = a3 + R.foot - (leg.front ? 1.9 : 1.2) * amp * fold;
+        footAngle = a3 + R.foot - (leg.front ? 1.9 : 1.2) * Math.max(amp, 0.4 * trotting) * fold;
         if (swing < 0.15) footAngle = lerpAngle(psiLift + Math.PI - pitch, footAngle, smoothstep(swing, 0, 0.15));
         else if (swing > 0.85) footAngle = lerpAngle(footAngle, R.psi + Math.PI - pitch, smoothstep(swing, 0.85, 1));
       }
+      if (tuck > 0) footAngle = lerpAngle(footAngle, a3 + R.foot - (leg.front ? 1.3 : 0.9), tuck);
+      if (fall > 0) footAngle = lerpAngle(footAngle, a3 + R.foot - (leg.front ? 0.6 : 0.3), fall);
       leg.g4.rotation.z = footAngle - R.a4 - (a3 - R.a3);
     }
 
     // collo e testa: si distendono in avanti con la velocità e annuiscono a ogni falcata
     // da fermo (ai cancelletti) collo alto e testa all'erta, così si vede sopra le porte
-    const nod = 0.075 * amp * Math.cos(TAU * (cyc - 0.05));
-    h.neck.rotation.z = -0.38 * amp + nod + idle * (0.14 + 0.05 * Math.sin(t * 0.6 + seed));
+    // sul salto il collo si allunga verso il basso e si rialza all'atterraggio; negli imprevisti la testa si alza
+    // al galoppo annuisce una volta per falcata, al passo due; al trotto la testa resta ferma
+    const gallopNod = 0.075 * amp * Math.cos(TAU * (cyc - 0.05)) * cantering;
+    const walkNod = 0.045 * Math.cos(2 * TAU * (cyc - 0.05)) * moving * (1 - trotting);
+    const nod = (gallopNod + walkNod) * (1 - air);
+    const bascule = jumping ? -0.2 * Math.sin(Math.PI * ju) + 0.14 * smoothstep(ju, 0.75, 1) : 0;
+    const alarm = 0.15 * slow + 0.24 * slip + 0.3 * fall;
+    // portamento: disteso in avanti al galoppo, alto quando frena, più basso quando spinge
+    const carriage = -0.38 * amp * cantering + 0.26 * brake - 0.1 * drive;
+    h.neck.rotation.z = carriage + nod + bascule + alarm + idle * (0.14 + 0.05 * Math.sin(t * 0.6 + seed));
     h.neck.rotation.y = idle * 0.14 * Math.sin(t * 0.45 + seed * 2);
-    const headAngle = lerp(HEAD_REST + 0.17 * idle, -0.6, amp) - 0.5 * nod + idle * 0.04 * Math.sin(t * 1.1 + seed);
+    const headAngle = lerp(HEAD_REST + 0.17 * idle, -0.6, amp * cantering) - 0.5 * nod - 0.14 * brake + idle * 0.04 * Math.sin(t * 1.1 + seed);
     h.head.rotation.z = headAngle - h.neck.rotation.z;
     h.ears.forEach((ear, k) => {
       const flick = idle * 0.35 * Math.max(0, Math.sin(t * 2.6 + seed * 3 + k * 2.1) - 0.7);
-      ear.rotation.z = 0.5 * amp - flick;
+      ear.rotation.z = 0.5 * amp + 0.3 * brake - flick;
     });
 
     // coda: si alza e si distende all'indietro, le ciocche ondeggiano nel vento
-    h.tail.rotation.z = -0.8 * amp + idle * 0.05 * Math.sin(t * 0.8 + seed);
+    h.tail.rotation.z = -0.8 * amp - 0.35 * (lift / JUMP_HEIGHT) + idle * 0.05 * Math.sin(t * 0.8 + seed);
     h.tail.rotation.x = (0.22 - 0.14 * amp) * Math.sin(t * (1.6 + 2.2 * amp) + seed);
     h.tailSegments.forEach((segment, k) => {
       const wave = Math.sin(t * (2 + 8 * amp) - k * 1.25 + seed);
@@ -1864,33 +2225,41 @@
       segment.rotation.x = (0.05 + 0.1 * amp) * Math.sin(t * (1.7 + 5 * amp) - k * 0.9 + seed * 2);
     });
 
-    // criniera al vento: le punte si sollevano e ondeggiano
+    // criniera al vento: le punte si sollevano dal collo e ondeggiano
     const attr = h.mane.geometry.attributes.position;
     const base = h.mane.userData.base;
-    const rows = h.mane.geometry.userData.rows;
+    const { tip, column, side } = h.mane.geometry.userData;
     for (let i = 0; i < attr.count; i += 1) {
-      const k = (i % rows) / (rows - 1);
-      const col = Math.floor(i / rows);
-      const flutter = k * (0.01 + 0.045 * amp) * Math.sin(col * 0.9 - t * (3 + 10 * amp) + seed);
+      const k = tip[i];
+      const flutter = k * (0.01 + 0.045 * amp) * Math.sin(column[i] * 0.9 - t * (3 + 10 * amp) + seed);
       attr.array[i * 3] = base[i * 3] - k * 0.04 * amp;
       attr.array[i * 3 + 1] = base[i * 3 + 1] + k * 0.03 * amp;
-      attr.array[i * 3 + 2] = base[i * 3 + 2] + flutter + k * 0.03 * amp;
+      attr.array[i * 3 + 2] = base[i * 3 + 2] + side[i] * (flutter + k * 0.03 * amp);
     }
     attr.needsUpdate = true;
 
-    // fantino: resta quasi orizzontale mentre il cavallo beccheggia e spinge col collo
-    h.jockey.position.y = JOCKEY_Y + 0.02 * amp * Math.cos(TAU * (cyc - 0.85));
+    // fantino: resta quasi orizzontale mentre il cavallo beccheggia e spinge col collo; quando il
+    // cavallo frena o ha un imprevisto si raddrizza in sella, dopo il traguardo si rialza del tutto
+    const relaxed = h.runner.finished ? 1 - smoothstep(speed, 2.5, 10) : 0;
+    const crouch = gait > 0.5 ? -0.04 * amp * Math.cos(TAU * (cyc - 0.5)) * cantering : 0.08;
+    h.jockey.position.y = JOCKEY_Y + 0.02 * amp * Math.cos(TAU * (cyc - 0.85)) * cantering * (1 - air);
     h.jockey.rotation.z = -0.8 * pitch;
-    h.jockeyTorso.position.x = 0.035 * amp * Math.cos(TAU * (cyc - 0.05));
-    h.jockeyTorso.rotation.z = gait > 0.5 ? -0.04 * amp * Math.cos(TAU * (cyc - 0.5)) : 0.08;
-    if (h.whip) h.whip.rotation.z = 0.6 + (amp > 0.6 ? 0.7 * Math.max(0, Math.sin(t * 3.3 + seed * 3) - 0.3) : 0);
+    h.jockeyTorso.position.x = 0.035 * amp * Math.cos(TAU * (cyc - 0.05)) * cantering * (1 - air);
+    h.jockeyTorso.rotation.z = Math.min(0.95, crouch + 0.42 * brake - 0.05 * drive + 0.5 * relaxed + 0.24 * slow + 0.2 * slip + 0.25 * fall);
+    const whipping = amp > 0.6 && !jumping && !incident;
+    if (h.whip) h.whip.rotation.z = 0.6 + (whipping ? 0.7 * Math.max(0, Math.sin(t * 3.3 + seed * 3) - 0.3) : 0);
 
     updateReins(h);
 
-    // leggera deriva in corsia
+    // leggera deriva in corsia; nella scivolata il posteriore sbanda
     h.lateral = gait > 0.5 ? 0.1 * amp * Math.sin(t * 1.1 + seed) : damp(h.lateral, 0, 2, dt);
-    h.root.rotation.y = gait > 0.5 ? -0.02 * amp * Math.cos(t * 1.1 + seed) : 0;
-    h.contact.material.opacity = 0.18 - 0.06 * amp * Math.max(0, Math.cos(TAU * (cyc - 0.8)));
+    h.root.rotation.y = (gait > 0.5 ? -0.02 * amp * Math.cos(t * 1.1 + seed) : 0) + 0.2 * slip * Math.sin(incidentTime * 9);
+
+    // in volo l'ombra di contatto si restringe e schiarisce, l'etichetta segue il cavallo
+    const height = lift / JUMP_HEIGHT;
+    h.contact.material.opacity = (0.18 - 0.06 * amp * Math.max(0, Math.cos(TAU * (cyc - 0.8)))) * (1 - 0.55 * height);
+    h.contact.scale.set(1.7 * (1 - 0.25 * height), 0.7 * (1 - 0.25 * height), 1);
+    h.label.position.y = 3.2 + 0.85 * lift - 0.9 * fall;
   }
 
 
@@ -2007,6 +2376,11 @@
     let leaderX = START_X;
     let meanX = START_X;
     let leaderZ = 0;
+    // chi è ancora in gara: dopo il primo arrivo la regia torna su di loro, perché conta l'arrivo dell'ultimo
+    let racingCount = 0;
+    let racingSum = 0;
+    let racingLeadX = -Infinity;
+    let racingLeadZ = 0;
     if (horses.length) {
       let sum = 0;
       horses.forEach((h) => {
@@ -2015,9 +2389,35 @@
           leaderX = h.x;
           leaderZ = h.root.position.z;
         }
+        if (!h.runner.finished) {
+          racingCount += 1;
+          racingSum += h.x;
+          if (h.x > racingLeadX) {
+            racingLeadX = h.x;
+            racingLeadZ = h.root.position.z;
+          }
+        }
       });
       meanX = sum / horses.length;
     }
+    const waitingForLast = S.phase === "racing" && racingCount > 0 && racingCount < horses.length;
+    if (S.cameraMode !== "chase") S.chaseZ = null;
+
+    // scivolata o caduta appena successa: per un paio di secondi la regia allarga un po' il campo
+    // e si sposta verso chi è rimasto indietro, così l'imprevisto si vede bene; poi torna sul gruppo
+    let drama = 0;
+    let dramaX = 0;
+    horses.forEach((h) => {
+      const incident = h.runner.incident;
+      if (!incident || incident.type === "slow") return;
+      const weight = (incident.type === "fall" ? 1 : 0.35) * (1 - smoothstep(incident.time, 1.5, 2.1));
+      if (weight > drama) {
+        drama = weight;
+        dramaX = h.x;
+      }
+    });
+    S.wide = S.snapCamera ? drama : damp(S.wide, drama, 3.5, dt);
+    const wide = S.wide;
 
     const pos = new THREE.Vector3();
     const look = new THREE.Vector3();
@@ -2043,7 +2443,11 @@
       rate = 2.2;
       S.trackX = START_X;
     } else {
-      const target = clamp(leaderX * 0.55 + meanX * 0.45 + 2.5, START_X - 4, TRACK_X1 - 22);
+      // con qualcuno già arrivato l'inquadratura resta sul traguardo e segue chi deve ancora tagliarlo
+      let focus = leaderX * 0.55 + meanX * 0.45 + 2.5;
+      if (waitingForLast) focus = Math.min(racingLeadX * 0.5 + (racingSum / racingCount) * 0.5 + 2.5, FINISH_X - 2);
+      else if (drama > 0) focus = lerp(focus, dramaX + 2.5, 0.8 * drama);
+      const target = clamp(focus, START_X - 4, TRACK_X1 - 22);
       S.trackX = S.snapCamera ? target : damp(S.trackX, target, S.phase === "finished" ? 2.2 : 3.4, dt);
       const tx = S.trackX;
       if (S.cameraMode === "free" && S.freePos) {
@@ -2059,15 +2463,20 @@
         look.set(w.x, 1.3, w.z);
         rate = 1.6;
       } else if (S.cameraMode === "heli") {
-        pos.set(tx - 11, 15.5, -19);
+        pos.set(tx - 11, 15.5 + 2.5 * wide, -19 - 3 * wide);
         look.set(tx + 6, 0.6, 1.2);
       } else if (S.cameraMode === "chase") {
-        const lz = damp(S.camLook.z, leaderZ, 2.5, dt);
-        pos.set(leaderX - 10.5, 3.9, lz - 4.2);
-        look.set(leaderX + 7, 1.2, lz + 0.6);
+        // insegue il primo; dopo il suo arrivo, il primo tra quelli ancora in gara. La corsia
+        // seguita ha un suo valore smorzato: la camera resta dietro e di fianco al cavallo a
+        // qualunque frequenza di fotogrammi
+        const followX = waitingForLast ? racingLeadX : leaderX;
+        const followZ = waitingForLast ? racingLeadZ : leaderZ;
+        S.chaseZ = S.chaseZ === null || S.snapCamera ? followZ : damp(S.chaseZ, followZ, 2.5, dt);
+        pos.set(followX - 10.5, 3.9, S.chaseZ - 4.2);
+        look.set(followX + 7, 1.2, S.chaseZ + 0.6);
         rate = 4.5;
       } else {
-        pos.set(tx - 5.5, 5.9, -23.5);
+        pos.set(tx - 5.5, 5.9 + 1.2 * wide, -23.5 - 4.5 * wide);
         look.set(tx + 5, 1.5, 0.8);
       }
       if (S.phase === "finished") {
@@ -2124,14 +2533,18 @@
         h.x = Math.max(h.x, targetX);
         h.coolSpeed = null;
       } else {
-        // oltre il traguardo il cavallo rallenta gradualmente fino a fermarsi nella zona di decelerazione
+        // oltre il traguardo il fantino lo riprende: frena deciso finché è lanciato, poi sempre più
+        // dolcemente, passando dal galoppo al trotto e al passo prima di fermarsi
         if (h.coolSpeed === null) h.coolSpeed = clamp(h.speed, 6, 24);
-        h.coolSpeed = Math.max(0, h.coolSpeed - dt * 7);
+        h.coolSpeed = Math.max(0, h.coolSpeed - dt * (3 + 4 * smoothstep(h.coolSpeed, 2, 9)));
         h.x += h.coolSpeed * dt;
       }
-      // velocità stimata sul tempo reale trascorso (non su dt clampato), così un frame lungo non la gonfia
+      // velocità stimata sul tempo reale trascorso (non su dt clampato), così un frame lungo non la gonfia;
+      // l'accelerazione che ne deriva guida la postura (frenata, spinta)
       const instSpeed = realDt > 0.001 ? clamp((h.x - h.prevX) / realDt, 0, 40) : h.speed;
+      const previousSpeed = h.speed;
       h.speed = damp(h.speed, instSpeed, 8, dt);
+      h.accel = dt > 0 ? damp(h.accel, (h.speed - previousSpeed) / dt, 6, dt) : h.accel;
       h.prevX = h.x;
       animateHorse(h, dt, t);
       h.root.position.set(h.x, 0, laneZ(i, S.horses.length) + h.lateral);
@@ -2139,11 +2552,24 @@
         leaderProgress = progress;
         leader = runner;
       }
-      if (h.speed > 4 && S.dust) {
-        const n = h.speed > 12 ? 3 : 2;
-        for (let k = 0; k < n; k += 1) {
-          const hind = k < 2;
-          emitDust(h.x + (hind ? -0.72 : 0.6) + rand(-0.25, 0.25), 0.12, h.root.position.z + (k % 2 ? 0.22 : -0.22), h.speed);
+      if (S.dust) {
+        const z = h.root.position.z;
+        // polvere degli zoccoli solo con le zampe a terra
+        if (h.speed > 4 && h.lift < 0.12) {
+          const n = h.speed > 12 ? 3 : 2;
+          for (let k = 0; k < n; k += 1) {
+            const hind = k < 2;
+            emitDust(h.x + (hind ? -0.72 : 0.6) + rand(-0.25, 0.25), 0.12, z + (k % 2 ? 0.22 : -0.22), h.speed);
+          }
+        }
+        // nuvola all'atterraggio e, più grande, quando il cavallo scivola o cade
+        if (h.touchdown) {
+          for (let k = 0; k < 8; k += 1) emitDust(h.x + 0.9 + rand(-0.4, 0.4), 0.12, z + rand(-0.3, 0.3), h.speed * 0.6);
+        }
+        // (nella caduta la polvere continua finché il cavallo striscia a terra)
+        const incident = runner.incident;
+        if (incident && incident.type !== "slow" && incident.time < (incident.type === "fall" ? 1.1 : 0.5) && h.speed > 0.8) {
+          for (let k = 0; k < 3; k += 1) emitDust(h.x + rand(-0.9, 0.9), 0.14, z + rand(-0.4, 0.4), h.speed * 0.5 + 3);
         }
       }
     });
@@ -2236,8 +2662,6 @@
     if (S.finishLight && S.finishLight.intensity > 0) {
       S.finishLight.intensity = Math.max(0, S.finishLight.intensity - dt * 22);
     }
-
-    S.renderer.render(S.scene, S.camera);
   }
 
   function resize() {
@@ -2251,6 +2675,13 @@
 
   // ─── API pubblica ──────────────────────────────────────────────────────────
   const Race3D = {
+    // Percorso di gara: lunghezza in metri, ostacoli e punto di atterraggio in frazione di pista
+    course: {
+      length: TRACK_LENGTH,
+      obstacles: OBSTACLE_PROGRESS.slice(),
+      landing: JUMP_LANDING / TRACK_LENGTH,
+    },
+
     init(container) {
       S.container = container;
       const canvas = document.createElement("canvas");
@@ -2281,6 +2712,7 @@
       buildGround();
       buildTrack();
       buildFinish();
+      buildObstacles();
       buildBoard();
       buildGrandstand();
       buildTrees();
