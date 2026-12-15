@@ -89,9 +89,10 @@ const race3d = window.Race3D || null;
 const COURSE = (race3d && race3d.course) || { obstacles: [0.3, 0.54, 0.78], landing: 3 / 130 };
 
 /*
- * Imprevisti dopo un salto: il cavallo può rallentare, scivolare o cadere. A ogni ostacolo le
- * probabilità sono identiche per tutti i cavalli, quindi l'ordine d'arrivo resta un sorteggio
- * alla pari: ogni partente ha la stessa probabilità di arrivare ultimo.
+ * Imprevisti dopo un salto: si atterra in una pozzanghera di fango e lì il cavallo può rallentare,
+ * scivolare o cadere. A ogni ostacolo le probabilità sono identiche per tutti i cavalli, quindi
+ * l'ordine d'arrivo resta un sorteggio alla pari: ogni partente ha la stessa probabilità di
+ * arrivare ultimo. (Il fango è solo scena: lo disegna race3d.js e non cambia i tempi.)
  */
 const INCIDENT_CHANCE = { slow: 0.05, slip: 0.03, fall: 0.015 };
 // Forma degli imprevisti leggeri: quanta velocità si perde (depth) e in quanti secondi il cavallo
@@ -102,8 +103,8 @@ const INCIDENT_SHAPES = {
   slow: { depth: 0.26, attack: 1.5, hold: 0.2, release: 2.0 },
   slip: { depth: 0.36, attack: 1.0, hold: 0.25, release: 2.2 },
 };
-const INCIDENT_VERBS = { slow: "rallenta", slip: "scivola", fall: "cade" };
-const INCIDENT_NOTES = { slow: "Rallentamento", slip: "Scivolata", fall: "Caduta" };
+const INCIDENT_VERBS = { slow: "rallenta nel fango", slip: "scivola nel fango", fall: "cade nel fango" };
+const INCIDENT_NOTES = { slow: "Rallentamento nel fango", slip: "Scivolata nel fango", fall: "Caduta nel fango" };
 const MIN_FINISH_GAP = 0.12; // secondi tra due arrivi consecutivi, perché l'ordine si legga a occhio
 const MAX_PROFILE_SAMPLES = 120 * 40;
 

@@ -13,6 +13,8 @@
  *
  * Il salto degli ostacoli dipende solo dalla posizione del cavallo. Gli imprevisti dopo un salto
  * arrivano da app.js in runner.incident = { type: "slow" | "slip" | "fall", level, time, side, rising }.
+ * Dopo ogni ostacolo c'è una pozzanghera di fango: è solo scena (schizzi, cavalli che si sporcano),
+ * non cambia i tempi di gara.
  */
 (function (global) {
   "use strict";
@@ -50,6 +52,17 @@
   const JUMP_LANDING = 3.0; // atterraggio dopo l'ostacolo
   const JUMP_LENGTH = JUMP_TAKEOFF + JUMP_LANDING;
   const JUMP_HEIGHT = 0.72; // quanto si solleva il tronco al culmine
+
+  // Fango: dopo ogni ostacolo c'è una pozzanghera (inizio e fine in metri oltre l'ostacolo; il
+  // bordo è ondulato, MUD_EDGE è di quanto può rientrare). Copre l'atterraggio e tutto il tratto in
+  // cui chi cade va giù, striscia e resta a terra: con le velocità di gara il cavallo tocca terra
+  // fra 5 e 7 metri dopo l'ostacolo e si ferma fra 7,5 e 11, lungo disteso fino a 12,4.
+  const MUD_START = 1.0;
+  const MUD_END = 13.4;
+  const MUD_EDGE = 0.8;
+  const MUD_HALF_WIDTH = 10.25;
+  const MUD_Y = 0.04; // superficie del fango, poco sopra la pista: gli zoccoli ci affondano appena
+  const MUD_SINK = 0.05; // quanto affonda in più il cavallo a terra
 
   // Mantelli: corpo, "punti" (arti inferiori), criniera/coda, muso, pomellatura
   const COATS = [
@@ -93,6 +106,8 @@
     crowd: null,
     flashes: [],
     dust: null,
+    splash: null,
+    mudGrain: null,
     board: null,
     finishLight: null,
     phase: "idle",
@@ -532,6 +547,7 @@
       const line = new THREE.Mesh(new THREE.PlaneGeometry(TRACK_LENGTH + 12, 0.07), mat);
       line.rotation.x = -Math.PI / 2;
       line.position.set(START_X + TRACK_LENGTH / 2 + 1, 0.035, z);
+      line.renderOrder = -2; // prima del fango, che così le copre
       group.add(line);
     }
     S.laneLines = group;
@@ -706,6 +722,225 @@
       });
       group.position.x = x;
       S.scene.add(group);
+    });
+  }
+
+  // Pozzanghera vista dall'alto, disegnata in metri: una mappa del colore e una maschera che ha nel
+  // rosso quanto il fango è bagnato (le pozze d'acqua) e nel verde il contorno, irregolare e sfumato
+  function makeMudTextures(planeL, planeW) {
+    const W = 512;
+    const H = 1024;
+    const rnd = seededRandom(23);
+    const half = (MUD_END - MUD_START) / 2;
+    const corner = 1.5;
+    // bordi ondulati: quello d'ingresso poco, quello d'uscita di più (mai oltre MUD_EDGE)
+    const waves = (size, a, b, c) => (z) => size * (0.52 * Math.sin(0.83 * z + a) + 0.31 * Math.sin(1.9 * z + b) + 0.17 * Math.sin(4.3 * z + c));
+    const entry = waves(0.45, rnd() * TAU, rnd() * TAU, rnd() * TAU);
+    const exit = waves(MUD_EDGE, rnd() * TAU, rnd() * TAU, rnd() * TAU);
+    const halfLength = (z, inset) => {
+      const over = Math.max(0, Math.abs(z) - (MUD_HALF_WIDTH - inset - corner));
+      return half - inset - corner + Math.sqrt(Math.max(0, corner * corner - over * over));
+    };
+    // contorno: rettangolo arrotondato, con i bordi d'ingresso e d'uscita ondulati
+    const trace = (ctx, inset) => {
+      const zMax = MUD_HALF_WIDTH - inset;
+      const n = 150;
+      ctx.beginPath();
+      for (let i = 0; i <= n; i += 1) {
+        const z = -zMax + (2 * zMax * i) / n;
+        ctx.lineTo(-halfLength(z, inset) + entry(z), z);
+      }
+      for (let i = n; i >= 0; i -= 1) {
+        const z = -zMax + (2 * zMax * i) / n;
+        ctx.lineTo(halfLength(z, inset) + exit(z), z);
+      }
+      ctx.closePath();
+    };
+    const layer = (background) => {
+      const ctx = makeCanvas(W, H).getContext("2d");
+      ctx.fillStyle = background;
+      ctx.fillRect(0, 0, W, H);
+      ctx.setTransform(W / planeL, 0, 0, H / planeW, W / 2, H / 2);
+      return ctx;
+    };
+    // riempie il contorno con il bordo sfumato (l'alone è l'ombra della forma, dello stesso colore)
+    const soft = (ctx, inset, fill, blur) => {
+      ctx.save();
+      ctx.shadowColor = fill;
+      ctx.shadowBlur = blur;
+      ctx.fillStyle = fill;
+      trace(ctx, inset);
+      ctx.fill();
+      ctx.restore();
+    };
+    const anywhere = () => [(rnd() - 0.5) * planeL, (rnd() - 0.5) * planeW];
+    // pozze d'acqua fangosa, dal contorno irregolare
+    const pools = Array.from({ length: 8 }, () => {
+      const z = (rnd() * 2 - 1) * (MUD_HALF_WIDTH - 1.6);
+      return { x: (rnd() * 2 - 1) * (halfLength(z, 1.4) - 0.6), z, rx: 0.5 + rnd() * 0.8, rz: 0.8 + rnd() * 1.5, turn: (rnd() - 0.5) * 0.7, phase: rnd() * TAU };
+    });
+    const blob = (ctx, p) => {
+      ctx.beginPath();
+      for (let i = 0; i <= 40; i += 1) {
+        const a = (i / 40) * TAU;
+        const k = 1 + 0.16 * Math.sin(3 * a + p.phase) + 0.09 * Math.sin(5 * a + 2 * p.phase);
+        const px = p.rx * k * Math.cos(a);
+        const pz = p.rz * k * Math.sin(a);
+        ctx.lineTo(p.x + px * Math.cos(p.turn) - pz * Math.sin(p.turn), p.z + px * Math.sin(p.turn) + pz * Math.cos(p.turn));
+      }
+      ctx.closePath();
+    };
+    const fillPools = (ctx, fill, blur) => {
+      ctx.save();
+      trace(ctx, 0.45);
+      ctx.clip();
+      ctx.shadowColor = fill;
+      ctx.shadowBlur = blur;
+      ctx.fillStyle = fill;
+      pools.forEach((p) => {
+        blob(ctx, p);
+        ctx.fill();
+      });
+      ctx.restore();
+    };
+    // schizzi caduti intorno ai due bordi
+    const drops = Array.from({ length: 170 }, () => {
+      const z = (rnd() * 2 - 1) * (MUD_HALF_WIDTH - 0.3);
+      const out = 0.05 + rnd() * rnd() * 0.75;
+      const x = rnd() < 0.5 ? -halfLength(z, 0) + entry(z) - out : halfLength(z, 0) + exit(z) + out;
+      return { x, z, r: 0.04 + rnd() * 0.13 };
+    });
+    const fillDrops = (ctx, fill, grow) => {
+      ctx.fillStyle = fill;
+      drops.forEach((d) => {
+        ctx.beginPath();
+        ctx.ellipse(d.x, d.z, d.r * 1.4 + grow, d.r + grow, 0, 0, TAU);
+        ctx.fill();
+      });
+    };
+
+    // colore: terra umida intorno, fango scuro e bagnato dentro, pozze appena più chiare
+    const color = layer("#a07c4d");
+    soft(color, 0, "#8a6841", 10);
+    soft(color, 0.4, "#5c4129", 16);
+    color.save();
+    trace(color, 0.05);
+    color.clip();
+    // chiazze larghe e morbide, più scure dove il fango è più bagnato (la grana fine la aggiunge
+    // lo shader, con una trama ripetuta che resta nitida anche da vicino)
+    const browns = ["#3f2c1c", "#75573a", "#49331f", "#6a4e33", "#35251a", "#7f6243"];
+    for (let i = 0; i < 520; i += 1) {
+      const [x, z] = anywhere();
+      const r = 0.18 + rnd() * 0.55;
+      const tone = browns[(rnd() * browns.length) | 0];
+      const glow = color.createRadialGradient(x, z, 0, x, z, r);
+      glow.addColorStop(0, tone);
+      glow.addColorStop(1, `${tone}00`);
+      color.globalAlpha = 0.25 + rnd() * 0.3;
+      color.fillStyle = glow;
+      color.beginPath();
+      color.ellipse(x, z, r * (1 + rnd() * 0.8), r, 0, 0, TAU);
+      color.fill();
+    }
+    // solchi lasciati dagli zoccoli nel senso di corsa
+    for (let i = 0; i < 110; i += 1) {
+      const [x, z] = anywhere();
+      color.globalAlpha = 0.12 + rnd() * 0.2;
+      color.strokeStyle = rnd() < 0.6 ? "#38271a" : "#86673f";
+      color.lineWidth = 0.03 + rnd() * 0.05;
+      color.beginPath();
+      color.moveTo(x, z);
+      color.lineTo(x + 0.5 + rnd() * 2, z + (rnd() - 0.5) * 0.15);
+      color.stroke();
+    }
+    color.restore();
+    fillPools(color, "#6d5339", 8);
+    fillDrops(color, "#5c4129", 0.05);
+
+    const alpha = layer("#000");
+    soft(alpha, 0, "#fff", 20);
+    fillDrops(alpha, "#fff", 0);
+
+    const wet = layer("#000");
+    soft(wet, 0.4, "#6a6a6a", 16);
+    wet.save();
+    trace(wet, 0.45);
+    wet.clip();
+    for (let i = 0; i < 420; i += 1) {
+      const [x, z] = anywhere();
+      const r = 0.2 + rnd() * 0.6;
+      const tone = rnd() < 0.5 ? "#262626" : "#a4a4a4";
+      const glow = wet.createRadialGradient(x, z, 0, x, z, r);
+      glow.addColorStop(0, tone);
+      glow.addColorStop(1, `${tone}00`);
+      wet.globalAlpha = 0.45;
+      wet.fillStyle = glow;
+      wet.beginPath();
+      wet.ellipse(x, z, r * (1 + rnd() * 0.8), r, 0, 0, TAU);
+      wet.fill();
+    }
+    wet.restore();
+    fillPools(wet, "#f2f2f2", 6);
+    fillDrops(wet, "#5a5a5a", 0);
+
+    // maschera: rosso = bagnato, verde = contorno
+    const outline = alpha.getImageData(0, 0, W, H).data;
+    const image = wet.getImageData(0, 0, W, H);
+    for (let i = 0; i < outline.length; i += 4) {
+      image.data[i + 1] = outline[i];
+      image.data[i + 2] = 0;
+      image.data[i + 3] = 255;
+    }
+    wet.putImageData(image, 0, 0);
+    const mask = new THREE.CanvasTexture(wet.canvas);
+    mask.anisotropy = S.maxAniso;
+    return { color: finishTexture(new THREE.CanvasTexture(color.canvas)), mask };
+  }
+
+  // Dopo ogni ostacolo una pozzanghera di fango larga quanto la pista
+  function buildMud() {
+    const planeL = MUD_END - MUD_START + 3.2;
+    const planeW = MUD_HALF_WIDTH * 2 + 1.1;
+    const textures = makeMudTextures(planeL, planeW);
+    const mat = new THREE.MeshStandardMaterial({ map: textures.color, alphaMap: textures.mask, transparent: true, depthWrite: false, roughness: 0.95, metalness: 0 });
+    // grana del fango, ripetuta a due scale diverse perché la ripetizione non si noti
+    const grain = mudGrainTexture();
+    // Il fango bagnato riflette il cielo, tanto più quanto più lo sguardo è radente: è questo che lo
+    // fa sembrare bagnato. Quanto è bagnato ogni punto arriva dal canale rosso della maschera; le
+    // pozze d'acqua restano lisce, il resto prende la grana.
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.mudSky = { value: new THREE.Color(0x93a4b0) };
+      shader.uniforms.mudGrain = { value: grain };
+      shader.uniforms.mudGrainScale = { value: new THREE.Vector2(planeL / 1.7, planeW / 1.7) };
+      shader.fragmentShader = shader.fragmentShader
+        .replace("#include <common>", "#include <common>\nuniform vec3 mudSky;\nuniform sampler2D mudGrain;\nuniform vec2 mudGrainScale;")
+        .replace("#include <emissivemap_fragment>", `#include <emissivemap_fragment>
+          #ifdef USE_ALPHAMAP
+            float mudWet = texture2D( alphaMap, vAlphaMapUv ).r;
+            vec2 mudUv = vAlphaMapUv * mudGrainScale;
+            float mudClod = 0.5 * ( texture2D( mudGrain, mudUv ).g + texture2D( mudGrain, mudUv * 0.37 + 0.31 ).g ) / 0.216;
+            float mudSoil = 1.0 - smoothstep( 0.62, 0.9, mudWet );
+            diffuseColor.rgb *= mix( 1.0, 0.56 + 0.44 * mudClod, mudSoil );
+            mudWet = saturate( mudWet + 0.3 * ( 1.0 - mudClod ) * mudSoil );
+            roughnessFactor = mix( 0.95, 0.22, mudWet );
+            float mudFacing = saturate( dot( normalize( vViewPosition ), normal ) );
+            totalEmissiveRadiance += mudSky * mudWet * mudWet * ( 0.04 + 0.96 * pow( 1.0 - mudFacing, 4.0 ) );
+          #endif`);
+    };
+    OBSTACLE_X.forEach((x, k) => {
+      const geo = new THREE.PlaneGeometry(planeL, planeW);
+      geo.rotateX(-Math.PI / 2);
+      // la stessa pozzanghera, specchiata, non sembra la stessa
+      const uv = geo.attributes.uv;
+      for (let i = 0; i < uv.count; i += 1) {
+        if (k % 2) uv.setY(i, 1 - uv.getY(i));
+        if (k % 3 === 2) uv.setX(i, 1 - uv.getX(i));
+      }
+      const mud = new THREE.Mesh(geo, mat);
+      mud.position.set(x + (MUD_START + MUD_END) / 2, MUD_Y, 0);
+      mud.receiveShadow = true;
+      mud.renderOrder = -1; // prima di polvere e ombre di contatto, che le si disegnano sopra
+      S.scene.add(mud);
     });
   }
 
@@ -1327,6 +1562,8 @@
       const uvs = new Float32Array(vertexCount * 2);
       // colori per vertice (mantello): chi non ne ha resta bianco, cioè del colore del materiale
       const colors = prepared.some((geo) => geo.attributes.color) ? new Float32Array(vertexCount * 3).fill(1) : null;
+      // quanto fango prende ogni vertice (vedi paintCoat): chi non lo dichiara resta pulito
+      const mud = prepared.some((geo) => geo.attributes.mud) ? new Float32Array(vertexCount * 3) : null;
       const indices = new Uint32Array(indexCount);
       let vo = 0;
       let io = 0;
@@ -1335,6 +1572,7 @@
         normals.set(geo.attributes.normal.array, vo * 3);
         if (geo.attributes.uv) uvs.set(geo.attributes.uv.array, vo * 2);
         if (colors && geo.attributes.color) colors.set(geo.attributes.color.array, vo * 3);
+        if (mud && geo.attributes.mud) mud.set(geo.attributes.mud.array, vo * 3);
         const src = geo.index.array;
         for (let k = 0; k < src.length; k += 1) indices[io + k] = src[k] + vo;
         vo += geo.attributes.position.count;
@@ -1346,6 +1584,7 @@
       merged.setAttribute("normal", new THREE.BufferAttribute(normals, 3));
       merged.setAttribute("uv", new THREE.BufferAttribute(uvs, 2));
       if (colors) merged.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+      if (mud) merged.setAttribute("mud", new THREE.BufferAttribute(mud, 3));
       merged.setIndex(new THREE.BufferAttribute(indices, 1));
       meshes.forEach((m) => {
         group.remove(m);
@@ -1427,20 +1666,76 @@
 
   // Colora un pezzo di mantello vertice per vertice. shade riceve la posizione (nelle coordinate
   // in cui il pezzo è modellato), la componente verticale della normale e il colore da riempire.
+  // soil, se c'è, dice quanto fango prende ogni vertice in tre casi: caduta sul fianco sinistro,
+  // caduta sul fianco destro, passaggio in una pozzanghera. Finisce nell'attributo "mud", che lo
+  // shader del mantello usa quando il cavallo si sporca (vedi muddy).
   const _paint = new THREE.Color();
-  function paintCoat(geometry, shade) {
+  const _soil = [0, 0, 0];
+  function paintCoat(geometry, shade, soil) {
     if (!geometry.attributes.normal) geometry.computeVertexNormals();
     const pos = geometry.attributes.position;
     const nor = geometry.attributes.normal;
     const colors = new Float32Array(pos.count * 3);
+    const mud = soil ? new Float32Array(pos.count * 3) : null;
     for (let i = 0; i < pos.count; i += 1) {
       shade(pos.getX(i), pos.getY(i), pos.getZ(i), nor.getY(i), _paint);
       colors[i * 3] = _paint.r;
       colors[i * 3 + 1] = _paint.g;
       colors[i * 3 + 2] = _paint.b;
+      if (mud) {
+        soil(pos.getX(i), pos.getY(i), pos.getZ(i), _soil);
+        mud.set(_soil, i * 3);
+      }
     }
     geometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+    if (mud) geometry.setAttribute("mud", new THREE.BufferAttribute(mud, 3));
     return geometry;
+  }
+
+  // Grana del fango (zolle e grumi): la stessa trama per le pozzanghere e per il mantello sporco
+  function mudGrainTexture() {
+    if (!S.mudGrain) {
+      S.mudGrain = makeNoiseTexture({ base: "#808080", spots: ["#565656", "#a8a8a8", "#6c6c6c", "#959595", "#3f3f3f", "#bdbdbd"], count: 2400, minR: 1.2, maxR: 5.5 });
+    }
+    return S.mudGrain;
+  }
+
+  // Un materiale che si può sporcare di fango. Sul mantello ogni vertice dice quanto fango gli
+  // tocca (attributo "mud") e amount quanto il cavallo è sporco nei tre casi; fantino e finimenti
+  // non hanno l'attributo e si sporcano tutti allo stesso modo (flat). Dove il totale, mosso dalla
+  // grana, supera la soglia la superficie è coperta: fitto dove il valore è alto, a schizzi sempre
+  // più radi dove è basso.
+  const MUD_COAT = new THREE.Color(0x66523d);
+  const NO_MUD = { value: new THREE.Vector3() };
+  function muddy(material, amount, flat) {
+    material.onBeforeCompile = (shader) => {
+      shader.uniforms.mudAmount = amount;
+      shader.uniforms.mudFlat = flat;
+      shader.uniforms.mudGrain = { value: mudGrainTexture() };
+      shader.uniforms.mudColor = { value: MUD_COAT };
+      shader.vertexShader = shader.vertexShader
+        .replace("#include <common>", "#include <common>\nattribute vec3 mud;\nuniform vec3 mudAmount;\nuniform float mudFlat;\nvarying float vMud;\nvarying vec2 vMudUv;")
+        .replace("#include <begin_vertex>", "#include <begin_vertex>\nvMud = dot( mud, mudAmount ) + mudFlat;\nvMudUv = position.xy * 2.3 + position.z * vec2( 1.7, 0.9 );");
+      shader.fragmentShader = shader.fragmentShader
+        .replace("#include <common>", "#include <common>\nuniform sampler2D mudGrain;\nuniform vec3 mudColor;\nvarying float vMud;\nvarying vec2 vMudUv;")
+        .replace("#include <color_fragment>", `#include <color_fragment>
+          float mudClod = ( texture2D( mudGrain, vMudUv ).g + texture2D( mudGrain, vMudUv * 0.31 + 0.4 ).g ) / 0.432;
+          float mudMask = smoothstep( 0.44, 0.56, vMud + 0.3 * ( mudClod - 1.0 ) ) * step( 0.02, vMud );
+          float mudTone = texture2D( mudGrain, vMudUv * 1.9 + 0.17 ).g / 0.216;
+          diffuseColor.rgb = mix( diffuseColor.rgb, mudColor * mix( 0.7, 1.2, saturate( 0.5 * mudTone ) ), mudMask );`)
+        // il fango è opaco: niente riflesso morbido del pelo dove copre
+        .replace("#include <roughnessmap_fragment>", "#include <roughnessmap_fragment>\nroughnessFactor = mix( roughnessFactor, 0.9, mudMask );")
+        .replace("#include <lights_physical_fragment>", "#include <lights_physical_fragment>\n#ifdef USE_SHEEN\nmaterial.sheenColor *= 1.0 - mudMask;\n#endif");
+    };
+  }
+
+  // Aggiorna quanto è sporco un cavallo: fango della caduta (mudFall, sul fianco mudSide) e delle
+  // pozzanghere attraversate (mudSplash). Chi cade sporca anche fantino, gualdrappa e finimenti.
+  function soilCoat(h) {
+    h.coatMud.value.set(h.mudSide < 0 ? h.mudFall : 0, h.mudSide < 0 ? 0 : h.mudFall, h.mudSplash);
+    h.soiled.forEach((part) => {
+      part.flat.value = part.amount * h.mudFall;
+    });
   }
 
   // Avvicina le normali di un muscolo a quelle del tronco su cui poggia: dove le due superfici si
@@ -1512,6 +1807,9 @@
       sheenRoughness: 0.6,
       sheenColor: bodyColor.clone().lerp(new THREE.Color(0xffffff), 0.6),
     });
+    // quanto è sporco di fango: caduta sul fianco sinistro, sul destro, pozzanghere attraversate
+    const coatMud = { value: new THREE.Vector3() };
+    muddy(coatMat, coatMud, { value: 0 });
     const grain = rnd() * 10;
     // lieve variazione naturale del colore lungo il corpo
     const mottle = (x, y, z) => 1 + 0.045 * Math.sin(x * 8.3 + grain) * Math.sin(y * 6.7 + z * 5.1 + grain * 2);
@@ -1535,6 +1833,26 @@
     const shadeEar = (x, y, z, ny, out) => {
       out.copy(bodyColor).lerp(pointsColor, 0.6 * smoothstep(y, 0.03, 0.12));
     };
+    // Fango (vedi paintCoat e muddy), nelle coordinate del tronco. Chi cade finisce a terra
+    // sul petto, piegato su un fianco: si copre di fango fino a mezzo costato, più in alto dal lato
+    // su cui è caduto, e sopra restano schizzi sempre più radi fino al dorso. Chi attraversa una
+    // pozzanghera si sporca le zampe, dallo zoccolo in su, ogni volta un po' di più.
+    const soilBody = (zShift = 0) => (x, y, z, out) => {
+      const zz = z + zShift;
+      for (let k = 0; k < 2; k += 1) {
+        const top = 1.1 + 0.14 * clamp((zz * (k ? 1 : -1)) / 0.2, -1, 1);
+        out[k] = 0.95 - 0.85 * smoothstep(y, top, top + 0.95) ** 0.55;
+      }
+      out[2] = 0.95 * (1 - smoothstep(y, 0.2, 1.05));
+    };
+    const soilTrunk = soilBody();
+    const soilNeck = (x, y, z, out) => soilTrunk(x + NECK_BASE[0], y + NECK_BASE[1], z, out);
+    // la testa resta alta: solo qualche schizzo
+    const soilHead = (x, y, z, out) => {
+      out[0] = 0.36;
+      out[1] = 0.36;
+      out[2] = 0;
+    };
     const muzzleMat = std(coat.muzzle, { roughness: 0.8 });
     const glintMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
     const hairMat = new THREE.MeshStandardMaterial({ map: makeHairTexture(coat.mane), alphaTest: 0.5, side: THREE.DoubleSide, roughness: 0.9 });
@@ -1555,12 +1873,12 @@
     root.add(body);
 
     // tronco e garrese
-    body.add(mesh(paintCoat(organicLoft(TRUNK, 26), shadeTrunk), coatMat));
-    body.add(mesh(paintCoat(ellipsoidGeo(0.2, 0.075, 0.085, 0.5, 1.555), shadeTrunk), coatMat));
+    body.add(mesh(paintCoat(organicLoft(TRUNK, 26), shadeTrunk, soilTrunk), coatMat));
+    body.add(mesh(paintCoat(ellipsoidGeo(0.2, 0.075, 0.085, 0.5, 1.555), shadeTrunk, soilTrunk), coatMat));
 
     // collo con criniera
     const neck = jointGroup(body, NECK_BASE);
-    neck.add(mesh(paintCoat(organicLoft(NECK, 22), shadeNeck), coatMat));
+    neck.add(mesh(paintCoat(organicLoft(NECK, 22), shadeNeck, soilNeck), coatMat));
     const mane = new THREE.Mesh(maneGeo(), hairMat);
     mane.castShadow = true;
     mane.userData.keep = true;
@@ -1570,7 +1888,7 @@
     // testa
     const head = jointGroup(neck, HEAD_POLL);
     head.rotation.z = HEAD_REST;
-    head.add(mesh(paintCoat(organicLoft(HEAD, 20), shadeHead), coatMat));
+    head.add(mesh(paintCoat(organicLoft(HEAD, 20), shadeHead, soilHead), coatMat));
     head.add(mesh(ellipsoidGeo(0.05, 0.05, 0.068, 0.585, -0.08, 0, 12), muzzleMat));
     const ears = [];
     const bits = [];
@@ -1652,7 +1970,8 @@
       const j = FRONT_JOINTS;
       // ogni pezzo viene colorato nelle coordinate di riposo, prima di essere agganciato al suo snodo
       const shade = shadeBody(sock);
-      const coatPart = (group, origin, geometry, z) => part(group, origin, paintCoat(geometry, shade), coatMat, z);
+      const soil = soilBody(side * FRONT_Z);
+      const coatPart = (group, origin, geometry, z) => part(group, origin, paintCoat(geometry, shade, soil), coatMat, z);
       const g0 = jointGroup(body, j.s0);
       g0.position.z = side * FRONT_Z;
       const g1 = jointGroup(g0, j.p1, j.s0);
@@ -1715,6 +2034,9 @@
         groundX: j.ground[0],
         bias: 0.02,
         offsets: gaitOffsets(side, true),
+        down: false,
+        step: 0,
+        stepX: 0,
       };
     }
 
@@ -1722,7 +2044,8 @@
     function buildHindLeg(side, sock) {
       const j = HIND_JOINTS;
       const shade = shadeBody(sock);
-      const coatPart = (group, origin, geometry, z) => part(group, origin, paintCoat(geometry, shade), coatMat, z);
+      const soil = soilBody(side * HIND_Z);
+      const coatPart = (group, origin, geometry, z) => part(group, origin, paintCoat(geometry, shade, soil), coatMat, z);
       const g1 = jointGroup(body, j.hip);
       g1.position.z = side * HIND_Z;
       const g2 = jointGroup(g1, j.stifle, j.hip);
@@ -1780,6 +2103,9 @@
         groundX: j.ground[0],
         bias: 0.12,
         offsets: gaitOffsets(side, false),
+        down: false,
+        step: 0,
+        stepX: 0,
       };
     }
     // ordine: anteriore sinistra, anteriore destra, posteriore sinistra, posteriore destra
@@ -1910,9 +2236,20 @@
     contact.scale.set(1.7, 0.7, 1);
     root.add(contact);
 
+    // per il fango: fantino, gualdrappa, coda e finimenti si sporcano quando il cavallo cade (i
+    // calzoni e gli stivali più del resto; il numero resta leggibile); il mantello ha i suoi pesi
+    const soiled = [[breechesMat, 0.64], [darkMat, 0.58], [tailMat, 0.6], [leatherMat, 0.52], [clothSilkMat, 0.52], [silkMat, 0.47], [numberMat, 0.43], [skinMat, 0.38]]
+      .map(([material, amount]) => {
+        const flat = { value: 0 };
+        muddy(material, NO_MUD, flat);
+        return { flat, amount };
+      });
+
     return {
       runner,
       root, body, neck, head, ears, legs, tail, tailSegments, mane, jockey, jockeyTorso: torso, hands, bits, reins, whip, label, contact,
+      coatMud,
+      soiled,
       phase: rnd(),
       seed: rnd() * 10,
       x: START_X,
@@ -1923,7 +2260,15 @@
       lateral: 0,
       jumpU: -1,
       lift: 0,
-      touchdown: false,
+      landX: START_X,
+      landed: -1,
+      // fango: quanto è sporco (zampe e caduta), su che fianco è caduto, per quanto gocciola
+      mudSplash: 0,
+      mudFall: 0,
+      mudSide: 1,
+      plunged: false,
+      spray: 0,
+      drip: 0,
     };
   }
 
@@ -1934,6 +2279,39 @@
       if (u > 0 && u < 1) return u;
     }
     return -1;
+  }
+
+  // Ostacolo dopo il quale il cavallo è atterrato andando da from a to (-1 se non è atterrato): gli
+  // zoccoli tornano a terra al 90% dell'arco del salto. Conta la posizione e non il fotogramma,
+  // così l'atterraggio non sfugge nemmeno quando i fotogrammi sono pochi e il cavallo fa più di
+  // mezzo metro per volta.
+  function landingBetween(from, to) {
+    let landed = -1;
+    for (let k = 0; k < OBSTACLE_X.length; k += 1) {
+      const touch = OBSTACLE_X[k] - JUMP_TAKEOFF + 0.9 * JUMP_LENGTH;
+      if (from < touch && to >= touch) landed = k;
+    }
+    return landed;
+  }
+
+  // Pozzanghera in cui si trova il punto x (indice dell'ostacolo che la precede), -1 sull'asciutto
+  function mudZone(x) {
+    for (let k = 0; k < OBSTACLE_X.length; k += 1) {
+      const d = x - OBSTACLE_X[k];
+      if (d > MUD_START + 0.4 && d < MUD_END - MUD_EDGE) return k;
+    }
+    return -1;
+  }
+
+  // Quanto fango c'è nel punto x: 0 sull'asciutto, 1 dentro la pozzanghera, sfumato ai bordi
+  function mudAt(x) {
+    for (let k = 0; k < OBSTACLE_X.length; k += 1) {
+      const d = x - OBSTACLE_X[k];
+      if (d > MUD_START && d < MUD_END) {
+        return smoothstep(d, MUD_START, MUD_START + 0.8) * (1 - smoothstep(d, MUD_END - MUD_EDGE - 0.4, MUD_END - MUD_EDGE + 0.4));
+      }
+    }
+    return 0;
   }
 
   // Metri che mancano al prossimo stacco
@@ -2056,7 +2434,8 @@
       tuckHind = smoothstep(ju, 0.16, 0.3) * (1 - smoothstep(ju, 0.86, 1));
     }
     const air = Math.max(tuckFront, tuckHind);
-    h.touchdown = jumping && h.jumpU < 0.9 && ju >= 0.9;
+    h.landed = landingBetween(h.landX, h.x);
+    h.landX = h.x;
     h.lift = lift;
 
     // imprevisto in corso dopo un salto
@@ -2100,7 +2479,8 @@
     const trotBob = 0.02 * Math.cos(2 * TAU * (cyc - 0.18)) * moving;
     const walkBob = 0.006 * Math.cos(2 * TAU * cyc) * moving;
     const bob = lerp(lerp(walkBob, trotBob, trotting), gallopBob, cantering) * (1 - air);
-    const bodyY = HOOF_GROUND - 0.07 * amp - 0.025 * brake + bob + lift - 0.16 * slip - FALL_DROP * fall + idle * 0.006 * Math.sin(t * 1.7 + seed);
+    // (nel fango chi cade affonda un po')
+    const bodyY = HOOF_GROUND - 0.07 * amp - 0.025 * brake + bob + lift - 0.16 * slip - (FALL_DROP + MUD_SINK * mudAt(h.x)) * fall + idle * 0.006 * Math.sin(t * 1.7 + seed);
     const fallPitch = (incident && incident.rising ? 0.2 : -0.3) * Math.sin(Math.PI * fall);
     const gallopPitch = 0.055 * amp * Math.cos(TAU * (cyc - 0.13)) * cantering;
     const walkPitch = 0.008 * Math.cos(2 * TAU * (cyc - 0.1)) * moving * (1 - trotting);
@@ -2193,6 +2573,12 @@
       if (tuck > 0) footAngle = lerpAngle(footAngle, a3 + R.foot - (leg.front ? 1.3 : 0.9), tuck);
       if (fall > 0) footAngle = lerpAngle(footAngle, a3 + R.foot - (leg.front ? 0.6 : 0.3), fall);
       leg.g4.rotation.z = footAngle - R.a4 - (a3 - R.a3);
+
+      // lo zoccolo ha appena toccato terra (1) o si è appena staccato (2): nel fango solleva schizzi
+      const down = swing < 0 && tuck < 0.5 && fall < 0.3;
+      leg.step = down === leg.down ? 0 : down ? 1 : 2;
+      leg.down = down;
+      leg.stepX = groundX + sweep * (swing < 0 ? 0.5 - p / duty : -0.5);
     }
 
     // collo e testa: si distendono in avanti con la velocità e annuiscono a ogni falcata
@@ -2271,47 +2657,53 @@
     const life = new Float32Array(N);
     const seed = new Float32Array(N);
     for (let i = 0; i < N; i += 1) seed[i] = Math.random();
+    const tint = new Float32Array(N);
     geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
     geo.setAttribute("aLife", new THREE.BufferAttribute(life, 1));
     geo.setAttribute("aSeed", new THREE.BufferAttribute(seed, 1));
+    geo.setAttribute("aTint", new THREE.BufferAttribute(tint, 1));
     const mat = new THREE.ShaderMaterial({
       transparent: true,
       depthWrite: false,
       uniforms: {
         map: { value: makeSoftCircleTexture() },
         color: { value: new THREE.Color(0xd9bd88) },
+        // gli spruzzi di acqua fangosa sono nuvole come la polvere, ma scure e più fitte
+        mud: { value: new THREE.Color().setRGB(0.42, 0.33, 0.24) },
         pixelRatio: { value: 1 },
       },
       vertexShader: `
-        attribute float aLife; attribute float aSeed;
+        attribute float aLife; attribute float aSeed; attribute float aTint;
         uniform float pixelRatio;
-        varying float vAlpha; varying float vSeed;
+        varying float vAlpha; varying float vSeed; varying float vTint;
         void main() {
           vSeed = aSeed;
+          vTint = aTint;
           vec4 mv = modelViewMatrix * vec4(position, 1.0);
           float grow = 1.0 - aLife;
           float size = (0.55 + grow * 2.1) * (0.8 + aSeed * 0.6);
-          vAlpha = aLife <= 0.0 ? 0.0 : pow(aLife, 1.4) * 0.5;
+          vAlpha = aLife <= 0.0 ? 0.0 : pow(aLife, 1.4) * (0.5 + 0.25 * aTint);
           gl_PointSize = size * pixelRatio * (320.0 / max(-mv.z, 1.0));
           gl_Position = projectionMatrix * mv;
         }`,
       fragmentShader: `
-        uniform sampler2D map; uniform vec3 color;
-        varying float vAlpha; varying float vSeed;
+        uniform sampler2D map; uniform vec3 color; uniform vec3 mud;
+        varying float vAlpha; varying float vSeed; varying float vTint;
         void main() {
           float a = texture2D(map, gl_PointCoord).a * vAlpha;
           if (a < 0.003) discard;
-          vec3 c = color * (0.9 + vSeed * 0.2);
+          vec3 c = mix(color, mud, vTint) * (0.9 + vSeed * 0.2);
           gl_FragColor = vec4(c, a);
         }`,
     });
     const points = new THREE.Points(geo, mat);
     points.frustumCulled = false;
     S.scene.add(points);
-    S.dust = { points, geo, positions, life, vel: new Float32Array(N * 3), N, cursor: 0, mat };
+    S.dust = { points, geo, positions, life, tint, vel: new Float32Array(N * 3), N, cursor: 0, mat };
   }
 
-  function emitDust(x, y, z, speed) {
+  // tint: 0 = polvere, 1 = spruzzo di fango
+  function emitDust(x, y, z, speed, tint = 0) {
     const d = S.dust;
     const i = d.cursor;
     d.cursor = (d.cursor + 1) % d.N;
@@ -2322,6 +2714,7 @@
     d.vel[i * 3 + 1] = rand(1.4, 3.2);
     d.vel[i * 3 + 2] = rand(-1.3, 1.3);
     d.life[i] = 1;
+    d.tint[i] = tint;
   }
 
   function updateDust(dt) {
@@ -2341,6 +2734,217 @@
     }
     d.geo.attributes.position.needsUpdate = true;
     d.geo.attributes.aLife.needsUpdate = true;
+    d.geo.attributes.aTint.needsUpdate = true;
+  }
+
+  // ─── Schizzi di fango ──────────────────────────────────────────────────────
+  // Zolle e gocce: a differenza della polvere sono piccole, scure e opache, volano in parabola
+  // e spariscono quando ricadono a terra
+  function buildSplash() {
+    const N = 3200;
+    const geo = new THREE.BufferGeometry();
+    const positions = new Float32Array(N * 3);
+    const life = new Float32Array(N);
+    const seed = new Float32Array(N);
+    const size = new Float32Array(N);
+    for (let i = 0; i < N; i += 1) seed[i] = Math.random();
+    geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute("aLife", new THREE.BufferAttribute(life, 1));
+    geo.setAttribute("aSeed", new THREE.BufferAttribute(seed, 1));
+    geo.setAttribute("aSize", new THREE.BufferAttribute(size, 1));
+    const mat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      uniforms: {
+        // (colori già pronti per lo schermo: lo shader li scrive così come sono)
+        dark: { value: new THREE.Color().setRGB(0.25, 0.17, 0.1) },
+        light: { value: new THREE.Color().setRGB(0.5, 0.39, 0.27) },
+        pixelRatio: { value: 1 },
+      },
+      vertexShader: `
+        attribute float aLife; attribute float aSeed; attribute float aSize;
+        uniform float pixelRatio;
+        varying float vAlpha; varying float vSeed;
+        void main() {
+          vSeed = aSeed;
+          vec4 mv = modelViewMatrix * vec4(position, 1.0);
+          float size = aSize * (0.09 + 0.22 * aSeed * aSeed);
+          vAlpha = aLife <= 0.0 ? 0.0 : min(1.0, aLife * 8.0);
+          gl_PointSize = max(size * pixelRatio * (320.0 / max(-mv.z, 1.0)), 1.6 * pixelRatio);
+          gl_Position = projectionMatrix * mv;
+        }`,
+      fragmentShader: `
+        uniform vec3 dark; uniform vec3 light;
+        varying float vAlpha; varying float vSeed;
+        void main() {
+          // goccia allungata, girata a caso: ogni schizzo ha la sua forma
+          vec2 p = gl_PointCoord - 0.5;
+          float turn = vSeed * 37.7;
+          p = vec2(cos(turn) * p.x - sin(turn) * p.y, sin(turn) * p.x + cos(turn) * p.y);
+          p.y *= 1.0 + 1.5 * fract(vSeed * 11.0);
+          float a = (1.0 - smoothstep(0.34, 0.5, length(p))) * vAlpha;
+          if (a < 0.02) discard;
+          // più chiara in alto, dove prende luce
+          vec3 c = mix(dark, light, fract(vSeed * 7.0)) * (1.12 - 0.3 * gl_PointCoord.y);
+          gl_FragColor = vec4(c, a);
+        }`,
+    });
+    const points = new THREE.Points(geo, mat);
+    points.frustumCulled = false;
+    S.scene.add(points);
+    S.splash = { points, geo, positions, life, size, vel: new Float32Array(N * 3), N, cursor: 0, mat, active: false };
+  }
+
+  // size: 1 = schizzo di uno zoccolo; più grande per le zolle sollevate da chi cade
+  function emitSplash(x, y, z, vx, vy, vz, size = 1) {
+    const s = S.splash;
+    const i = s.cursor;
+    s.cursor = (s.cursor + 1) % s.N;
+    s.positions[i * 3] = x;
+    s.positions[i * 3 + 1] = y;
+    s.positions[i * 3 + 2] = z;
+    s.vel[i * 3] = vx;
+    s.vel[i * 3 + 1] = vy;
+    s.vel[i * 3 + 2] = vz;
+    s.life[i] = 1;
+    s.size[i] = size;
+    s.active = true;
+  }
+
+  // (quando non vola niente, cioè quasi sempre, non c'è nulla da aggiornare)
+  function updateSplash(dt) {
+    const s = S.splash;
+    if (!s.active) return;
+    const drag = 1 - 0.7 * dt;
+    let flying = 0;
+    for (let i = 0; i < s.N; i += 1) {
+      if (s.life[i] <= 0) continue;
+      s.life[i] -= dt / 1.6;
+      s.vel[i * 3] *= drag;
+      s.vel[i * 3 + 1] = s.vel[i * 3 + 1] * drag - 11 * dt;
+      s.vel[i * 3 + 2] *= drag;
+      s.positions[i * 3] += s.vel[i * 3] * dt;
+      s.positions[i * 3 + 1] += s.vel[i * 3 + 1] * dt;
+      s.positions[i * 3 + 2] += s.vel[i * 3 + 2] * dt;
+      if (s.positions[i * 3 + 1] < 0.03) s.life[i] = 0;
+      if (s.life[i] > 0) flying += 1;
+    }
+    s.geo.attributes.position.needsUpdate = true;
+    s.geo.attributes.aLife.needsUpdate = true;
+    s.geo.attributes.aSize.needsUpdate = true;
+    s.active = flying > 0;
+  }
+
+  // Ventata di fango in tutte le direzioni: forward spinge nel senso di corsa, spread allarga, up alza
+  function splashBurst(x, z, count, forward, spread, up, size = 1) {
+    for (let k = 0; k < count; k += 1) {
+      const a = Math.random() * TAU;
+      const r = spread * Math.sqrt(Math.random());
+      emitSplash(x + rand(-0.3, 0.3), 0.06 + rand(0, 0.15), z + rand(-0.3, 0.3), forward * rand(0.3, 1.2) + Math.cos(a) * r, up * rand(0.35, 1), Math.sin(a) * r, size * rand(0.7, 1.3));
+    }
+  }
+
+  // Sotto uno zoccolo: una corona di schizzi quando tocca terra, zolle all'indietro quando si stacca
+  function hoofSplash(x, z, landing, speed) {
+    const power = clamp(speed / 14, 0.25, 1);
+    const count = Math.round((landing ? 8 : 9) * (0.4 + 0.6 * power));
+    for (let k = 0; k < count; k += 1) {
+      if (landing) {
+        const a = Math.random() * TAU;
+        const r = rand(0.8, 2.6) * power;
+        emitSplash(x + rand(-0.06, 0.06), 0.06, z + rand(-0.06, 0.06), Math.cos(a) * r + 0.12 * speed, rand(1.4, 3.4) * power, Math.sin(a) * r);
+      } else {
+        emitSplash(x + rand(-0.06, 0.06), 0.06, z + rand(-0.06, 0.06), -rand(1, 4.5) * power, rand(2.2, 5.2) * power, rand(-1.3, 1.3));
+      }
+    }
+  }
+
+  // Quello che un cavallo solleva: polvere sull'asciutto, fango nelle pozzanghere
+  function emitTrail(h, dt) {
+    const z = h.root.position.z;
+    const incident = h.runner.incident;
+    const mud = mudAt(h.x) > 0.5;
+    const fall = Boolean(incident) && incident.type === "fall";
+    const lying = fall && incident.level > 0.55 && !incident.rising;
+
+    // zoccoli, solo con le zampe a terra: polvere, oppure uno schizzo per ogni appoggio nel fango
+    if (h.lift < 0.12) {
+      if (h.speed > 4 && !mud) {
+        const n = h.speed > 12 ? 3 : 2;
+        for (let k = 0; k < n; k += 1) {
+          const hind = k < 2;
+          emitDust(h.x + (hind ? -0.72 : 0.6) + rand(-0.25, 0.25), 0.12, z + (k % 2 ? 0.22 : -0.22), h.speed);
+        }
+      }
+      for (let k = 0; k < 4; k += 1) {
+        const leg = h.legs[k];
+        if (leg.step && mudZone(h.x + leg.stepX) >= 0) {
+          hoofSplash(h.x + leg.stepX, z + (k % 2 ? 1 : -1) * (leg.front ? FRONT_Z : HIND_Z), leg.step === 1, h.speed);
+        }
+      }
+    }
+
+    // atterraggio dopo il salto: si atterra nella pozzanghera e si solleva una ventata di fango
+    if (h.landed >= 0) {
+      if (mudZone(h.x + 1.1) >= 0) {
+        splashBurst(h.x + 1.1, z, 40, 0.3 * h.speed, 3.2, 6, 1.15);
+        for (let k = 0; k < 6; k += 1) emitDust(h.x + 0.9 + rand(-0.4, 0.4), 0.12, z + rand(-0.3, 0.3), h.speed * 0.6, 1);
+      }
+      // attraversando le pozzanghere le zampe si sporcano, ogni volta un po' di più
+      const dirt = (h.landed + 1) / OBSTACLE_X.length;
+      if (dirt > h.mudSplash) {
+        h.mudSplash = dirt;
+        soilCoat(h);
+      }
+    }
+
+    // scivolata e caduta
+    if (incident && incident.type !== "slow") {
+      if (mud) {
+        if (lying) {
+          if (!h.plunged) {
+            // il tonfo: il cavallo finisce nel fango e ne esce coperto
+            h.plunged = true;
+            h.mudFall = 1;
+            h.mudSide = incident.side < 0 ? -1 : 1;
+            h.drip = 5;
+            soilCoat(h);
+            splashBurst(h.x + 0.4, z, 150, 0.45 * h.speed, 5.5, 7.5, 1.5);
+            for (let k = 0; k < 22; k += 1) emitDust(h.x + rand(-0.6, 1.4), 0.2, z + rand(-0.6, 0.6), h.speed * 0.5 + 3, 1);
+          }
+          // finché striscia solleva un'onda di fango davanti e ai lati
+          if (h.speed > 0.8) {
+            h.spray += dt * 22 * h.speed;
+            while (h.spray >= 1) {
+              h.spray -= 1;
+              const side = Math.random() < 0.5 ? -1 : 1;
+              emitSplash(h.x + rand(0.2, 1.3), 0.08, z + side * rand(0.1, 0.5), h.speed * rand(0.5, 1.1), rand(1.2, 4), side * rand(0.8, 4), 1.3);
+              if (Math.random() < 0.2) emitDust(h.x + rand(-0.5, 1.2), 0.16, z + rand(-0.5, 0.5), h.speed * 0.5 + 2, 1);
+            }
+          }
+        } else if (!fall && incident.level > 0.15 && h.speed > 0.8) {
+          // nella scivolata i posteriori partono di lato e sollevano fango
+          h.spray += dt * 110;
+          while (h.spray >= 1) {
+            h.spray -= 1;
+            emitSplash(h.x - 0.6 + rand(-0.3, 0.3), 0.06, z + rand(-0.3, 0.3), 0.25 * h.speed - rand(0, 3), rand(1.5, 3.8), rand(-3.5, 3.5));
+          }
+        }
+      } else if (incident.time < (fall ? 1.1 : 0.5) && h.speed > 0.8) {
+        for (let k = 0; k < 3; k += 1) emitDust(h.x + rand(-0.9, 0.9), 0.14, z + rand(-0.4, 0.4), h.speed * 0.5 + 3);
+      }
+    }
+    if (!fall) h.plunged = false;
+
+    // chi è caduto nel fango gocciola per qualche secondo, mentre si rialza e riparte
+    if (h.drip > 0 && !lying) {
+      h.drip -= dt;
+      h.spray += dt * 9 * h.drip;
+      while (h.spray >= 1) {
+        h.spray -= 1;
+        emitSplash(h.x + rand(-0.8, 0.9), h.body.position.y + rand(0.95, 1.4), z + rand(-0.25, 0.25), h.speed * rand(0.6, 0.95), rand(-0.6, 0.4), rand(-0.5, 0.5), 0.7);
+      }
+    }
   }
 
   // ─── Luci ──────────────────────────────────────────────────────────────────
@@ -2552,28 +3156,10 @@
         leaderProgress = progress;
         leader = runner;
       }
-      if (S.dust) {
-        const z = h.root.position.z;
-        // polvere degli zoccoli solo con le zampe a terra
-        if (h.speed > 4 && h.lift < 0.12) {
-          const n = h.speed > 12 ? 3 : 2;
-          for (let k = 0; k < n; k += 1) {
-            const hind = k < 2;
-            emitDust(h.x + (hind ? -0.72 : 0.6) + rand(-0.25, 0.25), 0.12, z + (k % 2 ? 0.22 : -0.22), h.speed);
-          }
-        }
-        // nuvola all'atterraggio e, più grande, quando il cavallo scivola o cade
-        if (h.touchdown) {
-          for (let k = 0; k < 8; k += 1) emitDust(h.x + 0.9 + rand(-0.4, 0.4), 0.12, z + rand(-0.3, 0.3), h.speed * 0.6);
-        }
-        // (nella caduta la polvere continua finché il cavallo striscia a terra)
-        const incident = runner.incident;
-        if (incident && incident.type !== "slow" && incident.time < (incident.type === "fall" ? 1.1 : 0.5) && h.speed > 0.8) {
-          for (let k = 0; k < 3; k += 1) emitDust(h.x + rand(-0.9, 0.9), 0.14, z + rand(-0.4, 0.4), h.speed * 0.5 + 3);
-        }
-      }
+      if (S.dust && S.splash) emitTrail(h, dt);
     });
     if (S.dust) updateDust(dt);
+    if (S.splash) updateSplash(dt);
     S.allStopped = S.horses.length > 0 && S.horses.every((h) => h.runner.finished && h.coolSpeed === 0);
 
     // telecamera & sole
@@ -2713,11 +3299,14 @@
       buildTrack();
       buildFinish();
       buildObstacles();
+      buildMud();
       buildBoard();
       buildGrandstand();
       buildTrees();
       buildDust();
+      buildSplash();
       S.dust.mat.uniforms.pixelRatio.value = renderer.getPixelRatio();
+      S.splash.mat.uniforms.pixelRatio.value = renderer.getPixelRatio();
 
       resize();
       if (typeof ResizeObserver !== "undefined") {
@@ -2744,6 +3333,10 @@
       buildGate(runners);
       buildLaneLines(runners.length);
       if (S.dust) S.dust.life.fill(0);
+      if (S.splash) {
+        S.splash.life.fill(0);
+        S.splash.active = true; // un ultimo aggiornamento, per far sparire gli schizzi rimasti
+      }
     },
 
     updateName(index, name) {
