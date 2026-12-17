@@ -84,6 +84,17 @@
   const { clamp, lerp, smoothstep } = THREE.MathUtils;
   const rand = (min, max) => min + Math.random() * (max - min);
   const damp = (current, target, rate, dt) => lerp(current, target, 1 - Math.exp(-rate * dt));
+  // Molla con smorzamento critico: porta s.p verso target (che si muove a velocità targetV) senza
+  // scatti né rimbalzi; se target salta, lo raggiunge partendo piano. La soluzione è esatta: la
+  // molla, da sola, fa lo stesso percorso a qualunque frequenza di fotogrammi.
+  function springTo(s, target, targetV, omega, dt) {
+    const dp = s.p + targetV * dt - target;
+    const dv = s.v - targetV;
+    const c = dv + omega * dp;
+    const e = Math.exp(-omega * dt);
+    s.p = target + (dp + c * dt) * e;
+    s.v = targetV + (dv - omega * c * dt) * e;
+  }
 
   // ─── Stato interno ─────────────────────────────────────────────────────────
   const S = {
@@ -117,7 +128,8 @@
     camLook: new THREE.Vector3(),
     trackX: START_X,
     wide: 0,
-    chaseZ: null,
+    shot: null,
+    chase: { live: false, subject: null, x: { p: 0, v: 0 }, z: { p: 0, v: 0 }, far: { p: 0, v: 0 }, low: { p: 0, v: 0 } },
     gatesOpen: false,
     gateAnim: 0,
     leaderName: "",
@@ -2975,37 +2987,218 @@
   }
 
   // ─── Telecamera ────────────────────────────────────────────────────────────
-  function computeCamera(dt) {
+  /*
+   * Inseguimento: la camera sta dietro e sopra il primo cavallo e lo guarda dall'alto, così chi gli
+   * corre vicino non lo copre. Dopo il suo arrivo segue chi deve ancora tagliare il traguardo, e
+   * alla fine l'ultimo arrivato: è lui che conta.
+   *
+   * Niente salti da un cavallo all'altro. Chi sta addosso al primo conta quasi quanto lui (il peso
+   * cala con il distacco): con la testa della corsa contesa la camera si mette in mezzo e si
+   * allontana quanto serve per tenerli tutti in campo, poi stringe su chi prende il largo. Al via,
+   * con tutti alla pari, parte quindi da un campo largo dietro i cancelletti. Verso il traguardo
+   * si allarga di nuovo e si mette dietro al gruppo: gli arrivi si susseguono in pochi decimi, e
+   * così si vedono tutti senza passare da uno all'altro. Se il cavallo da seguire non è in campo
+   * (chi è rimasto molto indietro dopo una caduta) non lo si va a cercare in volo: si stacca.
+   *
+   * L'inclinazione è fissa: la camera sale in proporzione alla distanza da cui inquadra.
+   */
+  const CHASE_BACK = 9.5; // metri dietro il cavallo seguito, a campo stretto
+  const CHASE_BACK_MAX = 24; // …e a campo largo; su uno schermo più alto che largo, fino a una volta e mezza
+  const CHASE_TILT = 0.36; // metri di altezza per ogni metro di distanza
+  const CHASE_AHEAD = 0.42; // il punto guardato è oltre il cavallo, di questa frazione della distanza
+  const CHASE_SIDE = 0.4; // quanto la camera resta verso il centro della pista rispetto al cavallo
+  const CHASE_REACH = 1.3; // metri di distacco dopo i quali un inseguitore conta molto meno del primo
+  const CHASE_PACK = [16, 24]; // nel finale fa gruppo chi è entro 16 m dal primo ancora in gara; oltre i 24 non conta
+  const CHASE_RATE = 3; // prontezza della camera: assorbe un cambio d'inquadratura in circa un secondo
+  const CHASE_LOST = 1.5; // quanto può uscire dal campo il cavallo seguito prima che si stacchi su di lui
+  const BANNER_CLEAR = 3.1; // altezza a cui si passa sotto lo striscione d'arrivo (comincia a 3,7 m)
+  const BANNER_GATE = FINISH_X - 1.5; // finché è più alta di così, la camera si ferma qui davanti
+  const chasePoint = new THREE.Vector3();
+  const labelPoint = new THREE.Vector3();
+  const labelSubject = new THREE.Vector3();
+  const chaseProbe = new THREE.PerspectiveCamera();
+
+  // Quanto è fuori campo un cavallo per una camera: fino a 1 è dentro l'inquadratura, 1 è il bordo;
+  // infinito se le sta alle spalle
+  function chaseMiss(camera, h) {
+    camera.updateMatrixWorld();
+    chasePoint.set(h.x, 1.2, h.root.position.z).project(camera);
+    return chasePoint.z > 1 ? Infinity : Math.max(Math.abs(chasePoint.x), Math.abs(chasePoint.y));
+  }
+
+  // Dove sta la camera e dove guarda, date posizione lungo la pista, distanza da cui inquadra,
+  // centro di traverso e quanto si è abbassata per passare sotto lo striscione (da 0 a 1)
+  const chaseDistance = (far) => clamp(far, CHASE_BACK * 0.8, 60);
+  // l'ultimo cavallo taglia il traguardo con la camera già bassa, che passa sotto lo striscione con lui
+  const chaseHeight = (far, low) => lerp(1.3 + CHASE_TILT * chaseDistance(far), BANNER_CLEAR, clamp(low, 0, 1));
+  const chaseTooHigh = (far, low) => chaseHeight(far, low) > BANNER_CLEAR + 0.15;
+
+  function chasePlace(along, far, across, low, pos, look) {
+    const distance = chaseDistance(far);
+    const height = chaseHeight(far, low);
+    let x = along;
+    if (chaseTooHigh(far, low)) x = Math.min(x, BANNER_GATE); // (mai attraverso lo striscione)
+    const z = clamp(across * (1 - CHASE_SIDE), -(HALF_W - 2.5), HALF_W - 2.5);
+    pos.set(x, height, z);
+    // guarda lungo la linea che dalla camera passa per il centro dell'inquadratura, più avanti
+    look.set(x + (1 + CHASE_AHEAD) * distance, 1.3, across + (across - z) * CHASE_AHEAD);
+  }
+
+  // Cosa inquadrare: dove mettere la camera lungo la pista (x), da che distanza inquadra, il centro
+  // di traverso (z) e il cavallo che non deve mai uscire dal campo
+  function chaseTarget() {
+    const horses = S.horses;
+    const racing = horses.filter((h) => !h.runner.finished);
+    if (!racing.length) {
+      let last = horses[0];
+      horses.forEach((h) => {
+        if ((h.runner.finishMs || 0) > (last.runner.finishMs || 0)) last = h;
+      });
+      return { subject: last, x: last.x - CHASE_BACK, distance: CHASE_BACK, z: last.root.position.z, low: 1 };
+    }
+    // larghezza del campo per ogni metro di distanza, e distanza da cui resta in campo, con un po'
+    // di margine, chi è a halfWidth metri dal centro
+    const halfView = Math.tan(THREE.MathUtils.degToRad(S.camera.fov / 2)) * S.camera.aspect;
+    const fit = (halfWidth) => (halfWidth + 1.6) / (0.8 * halfView);
+    // (su uno schermo verticale tutta la pista non entra da 24 metri: lì ci si può allontanare di più)
+    const backMax = CHASE_BACK_MAX * clamp(1 / S.camera.aspect, 1, 1.5);
+
+    let first = racing[0];
+    let leaderX = -Infinity;
+    racing.forEach((h) => {
+      if (h.x > first.x) first = h;
+    });
+    horses.forEach((h) => {
+      leaderX = Math.max(leaderX, h.x);
+    });
+    // (chi sta rimontando conta già da più lontano: fra un attimo sarà lui il primo. Quando il
+    // primo cade, la camera si allarga su chi arriva prima ancora che lo superino)
+    const weight = (h) => Math.exp(-(first.x - h.x) / (CHASE_REACH + 0.8 * Math.max(h.speed - first.speed, 0)));
+    let total = 0;
+    let z = 0;
+    racing.forEach((h) => {
+      total += weight(h);
+      z += weight(h) * h.root.position.z;
+    });
+    z /= total;
+    // (il primo pesa 1: la sua distanza dal centro non supera mai spread, quindi resta in campo,
+    // finché lo schermo è abbastanza largo da non dover fermare la camera alla distanza massima)
+    let spread = 0;
+    racing.forEach((h) => {
+      spread = Math.max(spread, weight(h) * Math.abs(h.root.position.z - z));
+    });
+    let distance = clamp(fit(spread), CHASE_BACK, backMax);
+    let x = first.x - distance;
+
+    // finale: dagli ultimi metri del primo in poi la camera si mette dietro a tutto il gruppo
+    const finale = smoothstep(leaderX, FINISH_X - 36, FINISH_X - 14);
+    if (finale > 0) {
+      const member = (h) => 1 - smoothstep(first.x - h.x, CHASE_PACK[0], CHASE_PACK[1]);
+      let depth = 0; // quanto è lungo il gruppo, dal primo all'ultimo
+      let members = 0;
+      let centre = 0;
+      racing.forEach((h) => {
+        depth = Math.max(depth, member(h) * (first.x - h.x));
+        members += member(h);
+        centre += member(h) * h.root.position.z;
+      });
+      centre /= members;
+      // dietro l'ultimo del gruppo quanto basta perché resti in campo: in basso (con questa
+      // inclinazione il bordo inferiore tocca terra a una distanza proporzionale all'altezza)…
+      const floor = Math.tan(Math.atan(CHASE_TILT / (1 + CHASE_AHEAD)) + THREE.MathUtils.degToRad(S.camera.fov * 0.4));
+      let behind = Math.max(CHASE_BACK, (1.3 + 0.5 * CHASE_TILT * depth) / (floor - CHASE_TILT));
+      // …e ai lati (chi è più avanti è più lontano dalla camera, e ha più campo intorno)
+      racing.forEach((h) => {
+        const ahead = Math.max(depth - (first.x - h.x), 0);
+        behind = Math.max(behind, member(h) * (fit(Math.abs(h.root.position.z - centre)) - ahead));
+      });
+      behind = Math.min(behind, backMax);
+      x = lerp(x, first.x - depth - behind, finale);
+      distance = lerp(distance, behind + 0.5 * depth, finale);
+      z = lerp(z, centre, finale);
+    }
+    // l'ultimo rimasto in gara, negli ultimi metri: la camera comincia a scendere, così arriva al
+    // traguardo già alla quota a cui si passa sotto lo striscione
+    const low = racing.length === 1 ? smoothstep(first.x, FINISH_X - 16, FINISH_X - 4) : 0;
+    return { subject: first, x, distance, z, low };
+  }
+
+  // Calcola posizione e punto guardato dell'inseguimento; restituisce true se bisogna staccare
+  function chaseView(dt, pos, look) {
+    if (!S.horses.length) {
+      pos.set(START_X - CHASE_BACK, 1.3 + CHASE_TILT * CHASE_BACK, 0);
+      look.set(START_X + CHASE_AHEAD * CHASE_BACK, 1.3, 0);
+      return false;
+    }
+    const target = chaseTarget();
+    const subject = target.subject;
+    const c = S.chase;
+    c.subject = subject;
+    // Dov'è il cavallo da seguire, visto da dove si trova adesso la camera? Se è alle sue spalle o
+    // ben fuori dal campo si stacca su di lui; se è appena fuori, come quando il primo cade e passa
+    // in testa chi correva più in là, lo si raggiunge con una panoramica. Si stacca solo se serve:
+    // su uno schermo stretto, con la testa della corsa contesa da un lato all'altro della pista, il
+    // cavallo resterebbe fuori anche dalla nuova inquadratura, e si staccherebbe a ogni fotogramma
+    let cut = false;
+    if (c.live && !S.snapCamera && chaseMiss(S.camera, subject) > CHASE_LOST) {
+      chasePlace(target.x, target.distance, target.z, target.low, pos, look);
+      chaseProbe.copy(S.camera);
+      chaseProbe.position.copy(pos);
+      chaseProbe.lookAt(look);
+      cut = chaseMiss(chaseProbe, subject) <= 1;
+    }
+    if (!c.live || cut || S.snapCamera) {
+      c.live = true;
+      c.x.p = target.x;
+      c.x.v = subject.speed;
+      [[c.z, target.z], [c.far, target.distance], [c.low, target.low]].forEach(([spring, value]) => {
+        spring.p = value;
+        spring.v = 0;
+      });
+    } else {
+      // (la camera corre con il cavallo: la molla lavora solo sugli scarti, e a regime non resta indietro)
+      // Posizione e distanza cambiano con lo stesso passo: a metà strada fra due inquadrature
+      // l'altezza resta quella giusta per il punto in cui si trova la camera. Quando invece c'è
+      // da stringere la camera scende più in fretta: da più in basso il cavallo vicino resta in campo
+      springTo(c.far, target.distance, 0, target.distance < c.far.p ? 1.8 * CHASE_RATE : CHASE_RATE, dt);
+      springTo(c.z, target.z, 0, CHASE_RATE, dt);
+      springTo(c.low, target.low, 0, 7, dt);
+      // Se all'ultimo arrivo la camera è ancora alta (due cavalli arrivati insieme, da un campo
+      // largo) rallenta e aspetta davanti allo striscione; appena è scesa riparte e lo raggiunge.
+      // Il vincolo sta nella molla, non solo nella posizione: così non c'è scatto quando si libera
+      const held = chaseTooHigh(c.far.p, c.low.p) && target.x > BANNER_GATE;
+      springTo(c.x, held ? BANNER_GATE : target.x, held ? 0 : subject.speed, CHASE_RATE, dt);
+      if (chaseTooHigh(c.far.p, c.low.p) && c.x.p > BANNER_GATE) {
+        c.x.p = BANNER_GATE;
+        c.x.v = Math.min(c.x.v, 0);
+      }
+    }
+    chasePlace(c.x.p, c.far.p, c.z.p, c.low.p, pos, look);
+    return cut;
+  }
+
+  function computeCamera(dt, realDt) {
     const horses = S.horses;
     let leaderX = START_X;
     let meanX = START_X;
-    let leaderZ = 0;
     // chi è ancora in gara: dopo il primo arrivo la regia torna su di loro, perché conta l'arrivo dell'ultimo
     let racingCount = 0;
     let racingSum = 0;
     let racingLeadX = -Infinity;
-    let racingLeadZ = 0;
     if (horses.length) {
       let sum = 0;
       horses.forEach((h) => {
         sum += h.x;
-        if (h.x > leaderX) {
-          leaderX = h.x;
-          leaderZ = h.root.position.z;
-        }
+        leaderX = Math.max(leaderX, h.x);
         if (!h.runner.finished) {
           racingCount += 1;
           racingSum += h.x;
-          if (h.x > racingLeadX) {
-            racingLeadX = h.x;
-            racingLeadZ = h.root.position.z;
-          }
+          racingLeadX = Math.max(racingLeadX, h.x);
         }
       });
       meanX = sum / horses.length;
     }
     const waitingForLast = S.phase === "racing" && racingCount > 0 && racingCount < horses.length;
-    if (S.cameraMode !== "chase") S.chaseZ = null;
 
     // scivolata o caduta appena successa: per un paio di secondi la regia allarga un po' il campo
     // e si sposta verso chi è rimasto indietro, così l'imprevisto si vede bene; poi torna sul gruppo
@@ -3026,6 +3219,8 @@
     const pos = new THREE.Vector3();
     const look = new THREE.Vector3();
     let rate = 3.2;
+    let shot = S.cameraMode; // l'inquadratura di questo fotogramma
+    let cut = false;
     const t = S.time;
 
     if (S.cameraMode === "free" && S.freePos) {
@@ -3033,6 +3228,7 @@
       look.copy(S.freeLook);
       rate = 8;
     } else if (S.phase === "idle") {
+      shot = "idle";
       // lenta orbita davanti ai cancelletti, da frontale a tre quarti
       const theta = -0.62 - 0.42 * Math.sin(t * 0.16);
       const radius = 14.5;
@@ -3041,6 +3237,7 @@
       rate = 1.4;
       S.trackX = START_X;
     } else if (S.phase === "countdown") {
+      shot = "countdown";
       const push = Math.min(S.phaseTime * 0.55, 2.6);
       pos.set(START_X + 11 - push * 0.45, 2.6 - push * 0.08, -9.5 + push * 0.5);
       look.set(START_X + 1.2, 1.5, 0.4);
@@ -3059,6 +3256,7 @@
         look.copy(S.freeLook);
         rate = 8;
       } else if (S.phase === "finished" && S.winnerHorse && S.allStopped) {
+        shot = "lap";
         // giro d'onore: lenta panoramica intorno al vincitore fermo, solo dal lato siepe
         // (mai attraverso gli altri cavalli fermi nelle corsie vicine)
         const w = S.winnerHorse.root.position;
@@ -3070,26 +3268,31 @@
         pos.set(tx - 11, 15.5 + 2.5 * wide, -19 - 3 * wide);
         look.set(tx + 6, 0.6, 1.2);
       } else if (S.cameraMode === "chase") {
-        // insegue il primo; dopo il suo arrivo, il primo tra quelli ancora in gara. La corsia
-        // seguita ha un suo valore smorzato: la camera resta dietro e di fianco al cavallo a
-        // qualunque frequenza di fotogrammi
-        const followX = waitingForLast ? racingLeadX : leaderX;
-        const followZ = waitingForLast ? racingLeadZ : leaderZ;
-        S.chaseZ = S.chaseZ === null || S.snapCamera ? followZ : damp(S.chaseZ, followZ, 2.5, dt);
-        pos.set(followX - 10.5, 3.9, S.chaseZ - 4.2);
-        look.set(followX + 7, 1.2, S.chaseZ + 0.6);
-        rate = 4.5;
+        // (con il tempo vero del fotogramma: i cavalli avanzano con l'orologio anche quando i
+        // fotogrammi sono pochi e il passo dell'animazione è limitato, e la camera resterebbe indietro)
+        cut = chaseView(Math.min(realDt, 0.4), pos, look);
+        rate = 14;
       } else {
         pos.set(tx - 5.5, 5.9 + 1.2 * wide, -23.5 - 4.5 * wide);
         look.set(tx + 5, 1.5, 0.8);
       }
-      if (S.phase === "finished") {
+      // (a corsa finita la camera ondeggia appena; non quella che insegue, che ha la sua traiettoria
+      // sotto lo striscione)
+      if (S.phase === "finished" && shot !== "chase") {
         pos.x += Math.sin(t * 0.3) * 0.8;
         pos.y += Math.sin(t * 0.22) * 0.25;
       }
     }
 
-    if (S.camPos.lengthSq() === 0 || S.snapCamera) {
+    // Da e verso l'inseguimento si stacca, come quando la regia cambia telecamera: il punto di vista
+    // è troppo diverso per arrivarci in volo (al via si passerebbe attraverso i cancelletti)
+    if (shot !== "chase") {
+      S.chase.live = false;
+      S.chase.subject = null;
+    }
+    if (S.shot !== shot && (S.shot === "chase" || shot === "chase")) cut = true;
+    S.shot = shot;
+    if (S.camPos.lengthSq() === 0 || S.snapCamera || cut) {
       S.camPos.copy(pos);
       S.camLook.copy(look);
     }
@@ -3139,7 +3342,12 @@
       } else {
         // oltre il traguardo il fantino lo riprende: frena deciso finché è lanciato, poi sempre più
         // dolcemente, passando dal galoppo al trotto e al passo prima di fermarsi
-        if (h.coolSpeed === null) h.coolSpeed = clamp(h.speed, 6, 24);
+        if (h.coolSpeed === null) {
+          h.coolSpeed = clamp(h.speed, 6, 24);
+          // (chi risulta arrivato è sul traguardo, anche se l'arrivo è stato deciso mentre la scheda
+          // era nascosta e sulla scena era rimasto indietro: altrimenti si fermerebbe a metà pista)
+          if (targetX - h.x > 1 + 30 * dt) h.x = targetX;
+        }
         h.coolSpeed = Math.max(0, h.coolSpeed - dt * (3 + 4 * smoothstep(h.coolSpeed, 2, 9)));
         h.x += h.coolSpeed * dt;
       }
@@ -3163,13 +3371,40 @@
     S.allStopped = S.horses.length > 0 && S.horses.every((h) => h.runner.finished && h.coolSpeed === 0);
 
     // telecamera & sole
-    const { leaderX } = computeCamera(dt);
+    const { leaderX } = computeCamera(dt, realDt);
     updateSun(S.phase === "idle" || S.phase === "countdown" ? START_X + 4 : S.trackX + 4);
 
-    // etichette: sfumano quando sono troppo vicine alla camera (inseguimento)
+    // etichette: sfumano quando sono troppo vicine alla camera. In inseguimento quelle dei cavalli
+    // più vicini rimpiccioliscono, così sullo schermo sono tutte grandi uguali, e quella che finisce
+    // davanti al cavallo seguito si fa quasi trasparente finché non si è spostata
+    const subject = S.shot === "chase" ? S.chase.subject : null;
+    if (subject) {
+      S.camera.updateMatrixWorld();
+      // (il cavallo seguito visto dalla camera: a destra, in alto, e a che distanza davanti)
+      labelPoint.set(subject.x, 1.3, subject.root.position.z).applyMatrix4(S.camera.matrixWorldInverse);
+      labelSubject.set(labelPoint.x, labelPoint.y, -labelPoint.z);
+    }
     S.horses.forEach((h) => {
       const d = S.camera.position.distanceTo(h.root.position);
-      h.label.material.opacity = smoothstep(d, 3.5, 9);
+      const size = S.shot === "chase" ? clamp(d / 18, 0.4, 1) : 1;
+      let clear = 1;
+      if (subject && h !== subject) {
+        labelPoint.set(h.x, h.label.position.y, h.root.position.z).applyMatrix4(S.camera.matrixWorldInverse);
+        const depth = -labelPoint.z;
+        // il cavallo seguito, riportato alla distanza dell'etichetta: le sta dietro? (Solo a campo
+        // stretto: nei campi larghi del via e dell'arrivo le etichette sono piccole, il cavallo
+        // seguito cambia di continuo e i nomi servono tutti)
+        if (depth > 0.5 && depth < labelSubject.z && labelSubject.z < 22) {
+          const k = depth / labelSubject.z;
+          const aside = Math.abs(labelSubject.x * k - labelPoint.x) - (1.7 * size + 0.7 * k);
+          const above = labelSubject.y * k - k - (labelPoint.y + 0.85 * size);
+          const below = labelPoint.y - (labelSubject.y * k + k);
+          if (aside < 0 && above < 0 && below < 0) clear = 0.2;
+        }
+      }
+      h.labelClear = damp(h.labelClear === undefined ? 1 : h.labelClear, clear, 10, dt);
+      h.label.material.opacity = smoothstep(d, 3.5, 9) * h.labelClear;
+      h.label.scale.set(3.4 * size, 0.85 * size, 1);
     });
 
     // tabellone
@@ -3332,6 +3567,8 @@
       });
       buildGate(runners);
       buildLaneLines(runners.length);
+      S.chase.live = false;
+      S.chase.subject = null;
       if (S.dust) S.dust.life.fill(0);
       if (S.splash) {
         S.splash.life.fill(0);
